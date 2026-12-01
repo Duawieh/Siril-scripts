@@ -1,0 +1,68 @@
+############################################################
+#
+#  OSC_Preprocessing_withDarkFlat_WithoutDebayer.ssf
+#
+#  彩机（OSC / DSLR）预处理，全程不解拜耳，直接出一张黑白马赛克
+#  叠加结果。拆分留给自己做。
+#
+#  与 OSC_Preprocessing_withDarkFlat.ssf 的差别只有两处：
+#      亮场校准   不加 -debayer，其余参数照旧
+#      叠加       去掉 -rgb_equal（马赛克是单通道，这个参数用不上）
+#  -cfa 和 -equalize_cfa 保留，这两个是给 CFA 马赛克用的，不是给解拜耳用的：
+#      -cfa           坏点校正按拜耳平面分开做，否则造出单像素假彩色点
+#      -equalize_cfa  把主平场三个通道均值拉平，不然平场偏色会变成通道偏差
+#
+#  不做 mirrorx：上下翻转会把拜耳图案从 RGGB 变成 GBRG，但 Siril 1.4.4
+#  的 mirrorx 不会同步改写 BAYERPAT 头，翻转后头里仍写 RGGB——之后再
+#  拆分，R 平面会被当成 G 平面。要翻的话等拆完或者合并完再翻。
+#
+#  拍了暗平场，整条流程因此不需要偏置场：暗平场和暗场本身都含
+#  偏置电平，再单拍 biases 属于重复扣减。本脚本不读 biases 文件夹。
+#
+#  在“脚本”菜单里复用：先把工作目录切到拍摄文件夹，再点本条目。
+#  工作目录下需要这四个子文件夹：
+#      lights\   darks\   flats\   darkflats\
+#
+#  产物：
+#      masters\              各主帧（平场在这里用暗平场校准）
+#      process\              中间序列
+#      result.fit            32 位线性叠加结果，单通道 CFA 马赛克
+#
+############################################################
+
+requires 1.3.4
+
+# --- 1/5  master dark-flat：转换暗平场帧并叠加 --------------
+cd darkflats
+convert darkflat -out=../process
+cd ../process
+stack darkflat rej 3 3 -nonorm -out=../masters/darkflat_stacked
+cd ..
+
+# --- 2/5  master flat：平场先减暗平场，再归一化叠加 ---------
+cd flats
+convert flat -out=../process
+cd ../process
+calibrate flat -dark=../masters/darkflat_stacked
+stack pp_flat rej 3 3 -norm=mul -out=../masters/pp_flat_stacked
+cd ..
+
+# --- 3/5  master dark：转换暗场帧并叠加 ---------------------
+cd darks
+convert dark -out=../process
+cd ../process
+stack dark rej 3 3 -nonorm -out=../masters/dark_stacked
+cd ..
+
+# --- 4/5  亮场校准：暗场 + 平场 + 热像素 + CFA 坏点校正 + 平场通道均衡 ---
+#     -cfa 和 -equalize_cfa 必须在，-debayer 必须不在
+cd lights
+convert light -out=../process
+cd ../process
+calibrate light -dark=../masters/dark_stacked -flat=../masters/pp_flat_stacked -cc=dark -cfa -equalize_cfa
+
+# --- 5/5  星点检测、对齐、叠加，存 32 位 CFA 马赛克 -------------------
+register pp_light
+stack r_pp_light rej 3 3 -norm=addscale -output_norm -32b -out=../result
+cd ..
+close

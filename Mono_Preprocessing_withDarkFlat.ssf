@@ -1,0 +1,74 @@
+############################################################
+#
+#  Mono_Preprocessing_withDarkFlat.ssf
+#
+#  OSC_Preprocessing_withDarkFlat 的单色相机版本。
+#  流程、目录约定、产物全部照旧，只去掉与拜耳阵列有关的处理：
+#      校准阶段  不再加 -cfa / -debayer / -equalize_cfa
+#      叠加阶段  不再加 -rgb_equal
+#  单色相机没有 CFA，加 -debayer 会报错，或者把灰度图拆成一堆假彩色。
+#
+#  拍了暗平场，整条流程因此不需要偏置场：暗平场和暗场本身都含
+#  偏置电平，再单拍 biases 属于重复扣减。本脚本不读 biases 文件夹。
+#
+#  在“脚本”菜单里复用：先把工作目录切到拍摄文件夹，再点本条目。
+#  工作目录下需要这四个子文件夹：
+#      lights\   darks\   flats\   darkflats\
+#
+#  产物：
+#      masters\              各主帧（平场在这里用暗平场校准）
+#      process\              中间序列
+#      result.fit            32 位线性叠加结果
+#
+#  为什么平场要用暗平场校准：
+#  Siril 的 calibrate 没有 -dark_flat 参数，暗平场在数学上就是
+#  “给平场减一次暗场”，所以写成 calibrate flat -dark=...
+#  暗平场里已经包含偏置成分，不要再加 -bias，否则偏置会被扣两次，
+#  平场偏暗，亮场被过度校正。
+#
+#  注：单色相机配滤镜轮时，一次只处理一个滤镜通道。换滤镜就换一个
+#  lights 文件夹重跑；或者把本脚本复制成 L / R / G / B 四份，
+#  各自指向自己的目录。
+#
+############################################################
+
+requires 1.3.4
+
+# --- 1/6  master dark-flat：转换暗平场帧并叠加 --------------
+cd darkflats
+convert darkflat -out=../process
+cd ../process
+stack darkflat rej 3 3 -nonorm -out=../masters/darkflat_stacked
+cd ..
+
+# --- 2/6  master flat：平场先减暗平场，再归一化叠加 ---------
+cd flats
+convert flat -out=../process
+cd ../process
+calibrate flat -dark=../masters/darkflat_stacked
+stack pp_flat rej 3 3 -norm=mul -out=../masters/pp_flat_stacked
+cd ..
+
+# --- 3/6  master dark：转换暗场帧并叠加 ---------------------
+cd darks
+convert dark -out=../process
+cd ../process
+stack dark rej 3 3 -nonorm -out=../masters/dark_stacked
+cd ..
+
+# --- 4/6  亮场校准：暗场 + 平场 + 热像素校正（单色，不去马赛克）---
+cd lights
+convert light -out=../process
+cd ../process
+calibrate light -dark=../masters/dark_stacked -flat=../masters/pp_flat_stacked -cc=dark
+
+# --- 5/6  星点检测与对齐 ------------------------------------
+register pp_light
+
+# --- 6/6  叠加，保存 32 位线性 FITS -------------------------
+stack r_pp_light rej 3 3 -norm=addscale -output_norm -32b -out=result
+load result
+mirrorx -bottomup
+save ../result
+cd ..
+close
