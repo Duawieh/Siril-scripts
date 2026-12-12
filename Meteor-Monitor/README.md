@@ -221,8 +221,15 @@ Siril findstar (siril-cli) : 382 星点，FWHM 3.62
 全部落在 Siril 的 382 里，但会漏掉 168 个——因为候选期的宽度估计只是近似，
 R 容易偏大。所以默认 `--box fixed`：宁可多收，不漏。
 
-坐标注意：Siril 导出的 CSV 里 Y 是 FITS 方向（自下而上），移植版输出图像坐标（自上而下），
-对比时要 `y_py = H-1-y_siril`。
+复核这个结论用 `tools/compare_findstar.py`：
+
+```bash
+python tools/compare_findstar.py stars_siril.csv stars_py.csv --height 3280
+```
+
+它按 2 px 容差配对、报位置偏差与 FWHM 对照，匹配率低于 95 % 时退出码非零，
+改完检测器可以直接当回归测试跑。坐标注意：Siril 的 CSV 里 Y 是 FITS 方向（自下而上），
+移植版是图像坐标（自上而下），所以要传 `--height` 做翻转。
 
 ### 还没做的魔改
 
