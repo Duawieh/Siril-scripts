@@ -19,6 +19,13 @@ from tkinter import ttk, messagebox
 import starfind as SF
 
 
+try:
+    import gpufit as _GP
+    _GPU_INFO = _GP.gpu_info()
+except Exception:                     # noqa: BLE001
+    _GPU_INFO = dict(available=False, name="", reason="gpufit unavailable")
+
+
 def _to_2d(data):
     """Siril hands back (H,W) or (H,W,C); tolerate both and a channel-first layout."""
     a = np.asarray(data)
@@ -37,7 +44,8 @@ class StarWindow(tk.Toplevel):
         self.siril = siril
         self.on_status = on_status
         self.rows = []
-        self.geometry("760x560")
+        self._path = None
+        self.geometry("760x620")
         try:
             self.attributes("-topmost", True)
         except Exception:                # noqa: BLE001
@@ -49,7 +57,7 @@ class StarWindow(tk.Toplevel):
         frm = ttk.Frame(self, padding=8)
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(0, weight=1)
-        frm.rowconfigure(3, weight=1)
+        frm.rowconfigure(4, weight=1)
 
         bar = ttk.Frame(frm)
         bar.grid(row=0, column=0, sticky="we", **pad)
@@ -82,8 +90,28 @@ class StarWindow(tk.Toplevel):
                   foreground="#888", wraplength=620, justify="left").grid(
             row=len(specs), column=0, columnspan=3, sticky="w", pady=(4, 0))
 
+        adv = ttk.LabelFrame(frm, text="Advanced", padding=6)
+        adv.grid(row=2, column=0, sticky="we", **pad)
+        adv.columnconfigure(1, weight=1)
+        self.var_gpu = tk.BooleanVar(value=_GPU_INFO["available"])
+        self.chk_gpu = ttk.Checkbutton(adv, text="GPU 加速（如果有）",
+                                       variable=self.var_gpu)
+        self.chk_gpu.grid(row=0, column=0, sticky="w")
+        if not _GPU_INFO["available"]:
+            self.chk_gpu.configure(state="disabled")
+        ttk.Label(adv, text=f"设备：{_GPU_INFO['name'] or 'CPU'}",
+                  foreground="#888").grid(row=0, column=2, sticky="e")
+        ttk.Label(adv, text="并行线程", width=18).grid(row=1, column=0, sticky="w")
+        self.var_threads = tk.IntVar(value=max(1, (os.cpu_count() or 4) // 2))
+        ttk.Spinbox(adv, from_=1, to=max(1, os.cpu_count() or 1),
+                    textvariable=self.var_threads, width=6).grid(row=1, column=1, sticky="w")
+        ttk.Label(adv, text="GraXpert 的 Batch Size 是图像批次；这里一次只处理一张图，"
+                            "所以对应的是拟合线程数。",
+                  foreground="#888", wraplength=620, justify="left").grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
         self.pb = ttk.Progressbar(frm, mode="indeterminate")
-        self.pb.grid(row=2, column=0, sticky="we", **pad)
+        self.pb.grid(row=3, column=0, sticky="we", **pad)
 
         cols = ("ratio", "maj", "min", "x", "y", "angle", "amp", "rmse")
         self.tree = ttk.Treeview(frm, columns=cols, show="headings")
@@ -92,7 +120,7 @@ class StarWindow(tk.Toplevel):
                         ("amp", "峰值/噪声", 80), ("rmse", "拟合 RMSE", 80)):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="e")
-        self.tree.grid(row=3, column=0, sticky="nsew", **pad)
+        self.tree.grid(row=4, column=0, sticky="nsew", **pad)
         self.tree.bind("<Double-1>", lambda e: self._zoom())
 
     def _sync(self, k):
@@ -114,6 +142,10 @@ class StarWindow(tk.Toplevel):
             img = _to_2d(data)
             if img.size == 0:
                 raise RuntimeError("当前没有图像")
+            try:
+                self._path = self.siril.get_image_filename()
+            except Exception:            # noqa: BLE001
+                self._path = None
             # CFA handling follows Siril: interpolate the non-green pixels and detect on
             # the resulting "green" frame at full resolution. No binning — that would be
             # a different algorithm, and PSF widths would no longer be comparable.
@@ -122,13 +154,25 @@ class StarWindow(tk.Toplevel):
                 hdr = self.siril.get_image_fits_header("dict") or {}
             except Exception:            # noqa: BLE001
                 hdr = {}
-            stars, meta = SF.find_stars(
-                img, ksigma=float(self.vars["sigma"].get()),
-                radius=int(self.vars["radius"].get()),
-                roundness=float(self.vars["round"].get()),
-                header=hdr, box="fixed",
-                n_jobs=max(1, (os.cpu_count() or 2) // 2),
-                max_candidates=200000)
+            use_gpu = bool(self.var_gpu.get()) and _GPU_INFO["available"]
+            stars = meta = None
+            if SF.native_exe() and self._path and os.path.isfile(self._path):
+                try:
+                    stars, meta = SF.find_stars_native(
+                        self._path, ksigma=float(self.vars["sigma"].get()),
+                        radius=int(self.vars["radius"].get()),
+                        roundness=float(self.vars["round"].get()),
+                        use_gpu=use_gpu)
+                except Exception:        # noqa: BLE001 - fall back to the pure Python path
+                    stars = None
+            if stars is None:
+                stars, meta = SF.find_stars(
+                    img, ksigma=float(self.vars["sigma"].get()),
+                    radius=int(self.vars["radius"].get()),
+                    roundness=float(self.vars["round"].get()),
+                    header=hdr, box="fixed",
+                    n_jobs=int(self.var_threads.get()),
+                    max_candidates=200000)
             self.after(0, self._fill, stars, meta, img.shape)
         except Exception as e:           # noqa: BLE001
             self.after(0, lambda: (self.pb.stop(), messagebox.showerror("星表", str(e))))
@@ -146,8 +190,9 @@ class StarWindow(tk.Toplevel):
                 f"{s['A']/max(meta['noise'],1e-6):.1f}", f"{s['rmse']:.2f}"))
         self.lbl_info.configure(
             text=f"{len(stars)} 源，其中 {len(shown)} 个 ratio ≥ {need:.1f}"
-                 f"（{shape[1]}×{shape[0]}，{'CFA 绿色插值' if meta.get('cfa') else '单色/已解拜耳'}，"
-                 f"阈值 {meta['threshold']:.1f}，噪声 {meta['noise']:.1f}）")
+                 f"（{shape[1]}×{shape[0]}，{'CFA 绿色插值' if meta.get('cfa') else '单色'}，"
+                 f"阈值 {meta['threshold']:.1f}，{meta.get('device', 'cpu')}"
+                 f"{'，%.0f ms' % sum(meta['ms'].values()) if meta.get('ms') else ''}）")
         if self.on_status:
             self.on_status(f"星表：{len(stars)} 源 / {len(shown)} 个细长")
 

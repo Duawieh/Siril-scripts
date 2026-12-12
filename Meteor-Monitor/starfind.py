@@ -33,6 +33,7 @@ Faithfulness notes
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 import numpy as np
@@ -266,6 +267,83 @@ def _fit_gaussian(sub, x0, y0, radius, sat=None):
                 r=float(min(fmaj, fmin) / max(fmaj, fmin, 1e-6)))
 
 
+
+# ------------------------------------------------------------------ native backend
+_HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def native_exe():
+    """Path to mmdetect.exe if it has been built, else None."""
+    import glob
+    cand = os.path.join(_HERE, "native", "mmdetect.exe")
+    if os.path.isfile(cand):
+        return cand
+    hits = sorted(glob.glob(os.path.join(_HERE, "native", "mmdetect*", "mmdetect.exe")))
+    return hits[0] if hits else None
+
+
+def find_stars_native(path, ksigma=1.0, radius=5, roundness=0.5, max_r=1.0,
+                      use_gpu=False, iters=30, exe=None, cfa=None):
+    """Run the compiled detector and parse its output.
+
+    The exe prints key=value lines and (optionally) a CSV; the CSV is read back so the
+    results are identical in shape to the pure-Python path.
+    """
+    import csv
+    import subprocess
+    import tempfile
+
+    exe = exe or native_exe()
+    if not exe:
+        raise FileNotFoundError("mmdetect.exe not built (see native/build.bat)")
+    tmp = tempfile.NamedTemporaryFile(suffix=".csv", delete=False)
+    tmp.close()
+    args = [exe, "--image", os.path.abspath(path), "--csv", tmp.name,
+            "--radius", str(int(radius)), "--sigma", str(float(ksigma)),
+            "--roundness", str(float(roundness)), "--max-r", str(float(max_r)),
+            "--iters", str(int(iters)), "--gpu" if use_gpu else "--cpu"]
+    if cfa is True:
+        args.append("--cfa-on")
+    elif cfa is False:
+        args.append("--cfa-off")
+    proc = subprocess.run(args, capture_output=True, text=True)
+    meta = {}
+    for line in proc.stdout.splitlines():
+        if "=" in line:
+            k, _, v = line.partition("=")
+            meta[k.strip()] = v.strip()
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or f"{exe} exited {proc.returncode}")
+
+    stars = []
+    with open(tmp.name, encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            stars.append(dict(x=float(row["x"]), y=float(row["y"]),
+                              A=float(row["A"]),
+                              fwhm_maj=float(row["fwhm_maj"]),
+                              fwhm_min=float(row["fwhm_min"]),
+                              ratio=float(row["ratio"]),
+                              angle=float(row["angle"]),
+                              rmse=float(row["rmse"]),
+                              r=1.0 / max(float(row["ratio"]), 1e-6),
+                              s_est=0.0))
+    os.unlink(tmp.name)
+    m = dict(noise=float(meta.get("noise", 0) or 0),
+             median=float(meta.get("median", 0) or 0),
+             threshold=float(meta.get("threshold", 0) or 0),
+             shape=(int(meta.get("shape", "0x0").split("x")[1]),
+                    int(meta.get("shape", "0x0").split("x")[0])),
+             candidates=int(meta.get("candidates", 0) or 0),
+             cfa=meta.get("cfa") == "1",
+             device=meta.get("device", "cpu"),
+             backend="native",
+             ms=dict(read=float(meta.get("ms_read", 0) or 0),
+                     candidates=float(meta.get("ms_candidates", 0) or 0),
+                     fit=float(meta.get("ms_fit", 0) or 0),
+                     reject=float(meta.get("ms_reject", 0) or 0)))
+    return stars, m
+
+
 # ---------------------------------------------------------------------- driver
 _POOL = {}
 
@@ -315,11 +393,16 @@ def find_stars(img, ksigma=1.0, radius=5, roundness=0.5, max_r=1.0,
                rmse_max=0.2, max_stars=0, max_candidates=200000, premask=None,
                min_a=0.0, max_a=0.0, min_sep=None, n_jobs=1, box="fixed",
                flatten=False, flatten_sigma=None, noise_mode="fn1",
-               cfa=None, header=None):
+               cfa=None, header=None, backend="python", use_gpu=False, path=None):
     """Detect sources. Returns (list of dicts, meta), strongest amplitude first.
 
     cfa: optional 2x2 green mask; if None it is taken from `header` when given.
+    backend="native" runs native/mmdetect.exe instead and ignores the rest of the
+    numeric arguments (they are forwarded).
     """
+    if backend == "native" and path:
+        return find_stars_native(path, ksigma, radius, roundness, max_r,
+                                 use_gpu=use_gpu)
     img = np.asarray(img, dtype=np.float32)
     if img.ndim == 3:
         img = img[..., :3].mean(axis=2) if img.shape[2] >= 3 else img[..., 0]
@@ -445,15 +528,30 @@ def main(argv=None):
                     help="subtract a large-scale background (not in the C original)")
     ap.add_argument("--noise-mode", choices=("fn1", "mad"), default="fn1")
     ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--backend", choices=("python", "native"), default="native")
+    ap.add_argument("--gpu", action="store_true")
+    ap.add_argument("--exe", default=None)
     ap.add_argument("--box", choices=("fixed", "auto"), default="fixed",
                     help="fitting box: fixed = radius, auto = Siril's adaptive R")
     ap.add_argument("--limit", type=int, default=20)
     ap.add_argument("--csv", default=None, help="write the star table")
     a = ap.parse_args(argv)
-    img, hdr = load_frame(a.image)
-    stars, meta = find_stars(img, a.sigma, a.radius, a.roundness, a.max_r,
-                             flatten=a.flatten, noise_mode=a.noise_mode,
-                             header=hdr, n_jobs=a.jobs, box=a.box)
+    if a.backend == "native":
+        stars, meta = find_stars_native(a.image, a.sigma, a.radius, a.roundness,
+                                        a.max_r, use_gpu=a.gpu, exe=a.exe)
+        print("%s  shape=%s  cfa=%s  noise=%.2f  threshold=%.1f  candidates=%d  "
+              "device=%s" % (a.image, meta["shape"], meta["cfa"], meta["noise"],
+                             meta["threshold"], meta["candidates"], meta["device"]))
+        print("%d 星点   (%.0f ms)" % (len(stars), sum(meta["ms"].values())))
+    else:
+        img, hdr = load_frame(a.image)
+        stars, meta = find_stars(img, a.sigma, a.radius, a.roundness, a.max_r,
+                                 flatten=a.flatten, noise_mode=a.noise_mode,
+                                 header=hdr, n_jobs=a.jobs, box=a.box)
+        print("%s  shape=%s  cfa=%s  noise=%.2f  threshold=%.1f  candidates=%d"
+              % (a.image, meta["shape"], meta["cfa"], meta["noise"],
+                 meta["threshold"], meta["candidates"]))
+        print("%d 星点" % len(stars))
     print("%s  shape=%s  cfa=%s  noise=%.2f  threshold=%.1f  candidates=%d"
           % (a.image, meta["shape"], meta["cfa"], meta["noise"],
              meta["threshold"], meta["candidates"]))

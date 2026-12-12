@@ -27,6 +27,7 @@ python gui.py --target X:/data/lights --port 8765
 
 ```bash
 python starfind.py frame.fit --radius 40 --roundness 0.03 --csv stars.csv
+python starfind.py frame.fit --radius 5 --gpu        # 走编译版，可选 CUDA
 ```
 
 面板里四个滑块实时重算，一帧 60 ms 左右——因为残差图只跟分块和背景模型有关，与检测阈值无关，所以每帧只算一次，拖滑块只是重跑 Hough。左边还有「跑全部（当前参数）」，用来把调好的参数套到整批。
@@ -230,6 +231,51 @@ python tools/compare_findstar.py stars_siril.csv stars_py.csv --height 3280
 它按 2 px 容差配对、报位置偏差与 FWHM 对照，匹配率低于 95 % 时退出码非零，
 改完检测器可以直接当回归测试跑。坐标注意：Siril 的 CSV 里 Y 是 FITS 方向（自下而上），
 移植版是图像坐标（自上而下），所以要传 `--height` 做翻转。
+
+### 原生 exe（C++ + CUDA）
+
+`native/` 是同一套流程的编译版，Python 只负责启动它并读回 CSV：
+
+```
+native/
+├── mmdetect.cpp    FITS 读取、CFA 绿色插值、FnNoise1、阈值、候选、四方向检查、判据、CSV
+├── fit_cpu.cpp     批量 LM 拟合（OpenMP，一颗星一个线程，解析雅可比）
+├── fit_gpu.cu      同一算法的 CUDA 版（一颗星一个 thread，7×7 Cholesky 在线程内）
+├── common.h        两个后端共用的结构体
+├── build.bat       nvcc + MSVC 一条命令，产出 mmdetect.exe
+└── mmdetect.exe    编译产物（已提交，装了 VC 运行库就能直接跑）
+```
+
+编译：
+
+```bash
+native\build.bat        # 需要 CUDA Toolkit (nvcc) 和 MSVC 工具链；改 VCVARS 即可换路径
+```
+
+`starfind.py` 默认优先用 `native/mmdetect.exe`，找不到或运行失败才回退纯 Python：
+
+```bash
+python starfind.py frame.fit --radius 5            # 自动：有 exe 就用
+python starfind.py frame.fit --backend python      # 强制纯 Python
+python starfind.py frame.fit --gpu                 # 原生 + CUDA
+```
+
+**一致性**：同一帧、同一组参数，原生版与 findstar 的对照结果和 Python 版完全一致——
+381/382（99.7%）在 2 px 内，位置偏差中位 0.71 px，FWHM 长轴 3.40 vs 3.40。
+
+**速度**（该帧 3280×4948，1203 个候选）：
+
+| 实现 | 读图+插值 | 候选 | 拟合 | 合计 |
+|---|---|---|---|---|
+| 纯 Python（scipy 逐星） | 2.5 s | 0.4 s | 9.4 s | **13.7 s** |
+| 原生 CPU（OpenMP） | 0.43 s | 0.33 s | 0.05 s | **0.81 s** |
+| 原生 GPU（RTX 2060） | 0.46 s | 0.32 s | 0.19 s | **0.97 s** |
+| Siril findstar（C，12 线程） | — | — | — | 0.88 s |
+
+**GPU 在这里不会更快，这是物理事实不是实现问题**：一帧 16 MP、1200 个候选，
+数据量小到 kernel 启动（每轮 30 次迭代）× 64 MB 显存往返就吃掉了并行收益。
+真要用上 GPU，得是「一次传几十帧、每帧几千个候选」的批处理场景——那是下一步的事。
+所以界面里 GPU 是可选开关，默认按 CPU 走。
 
 ### 还没做的魔改
 
