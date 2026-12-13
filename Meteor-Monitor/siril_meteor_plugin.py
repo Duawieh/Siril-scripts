@@ -62,7 +62,7 @@ except ImportError:                     # some minimal python builds ship withou
     messagebox = None
     HAVE_TK = False
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 MAX_WORKERS = 3
 
 
@@ -271,10 +271,10 @@ class Plugin:
             setattr(self, f"lbl_{key}", lbl)
             self._sync_label(key)
         ttk.Label(pf, text="连续性固定为 0.90（真轨迹恒为 1.00，星点链 0.3–0.6，不需要调）。",
-                  foreground="#888", wraplength=330, justify="left").grid(
+                  foreground="#888", wraplength=660, justify="left").grid(
             row=len(specs), column=0, columnspan=3, sticky="w", pady=(4, 0))
         ttk.Label(pf, text="弯曲度在针孔投影下应为 0，实测值来自镜头畸变。",
-                  foreground="#888", wraplength=330, justify="left").grid(
+                  foreground="#888", wraplength=660, justify="left").grid(
             row=len(specs) + 1, column=0, columnspan=3, sticky="w", pady=(0, 0))
 
         ttk.Label(pf, text="灵敏度", width=14).grid(row=len(specs) + 2, column=0,
@@ -284,8 +284,10 @@ class Plugin:
                      values=("标准", "暗弱优先")).grid(row=len(specs) + 2, column=1,
                                                        sticky="w", pady=(6, 0))
         ttk.Label(pf, text="暗弱优先会整体降低门槛：2σ 的轨迹过不了 3σ 掩膜，"
-                           "后面怎么放宽都没用。只对线性原始帧用；8 位成品图上会多出噪声候选。",
-                  foreground="#888", wraplength=330, justify="left").grid(
+                           "后面怎么放宽都没用。9 张流星图层实测：标准 7 条，暗弱 11 条；"
+                           "600 张深空原图上标准 0 候选、暗弱 1 条（真卫星轨迹）。"
+                           "只对线性原始帧用；8 位成品图上会多出噪声候选。",
+                  foreground="#888", wraplength=660, justify="left").grid(
             row=len(specs) + 3, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
         self.pb = ttk.Progressbar(frm, mode="determinate")
@@ -337,7 +339,7 @@ class Plugin:
             except Exception:           # noqa: BLE001
                 self.target = None
         if self.target is None:
-            self.lbl_target.configure(text="Siril 没有打开图像或序列，请用「选目录…」")
+            self.lbl_target.configure(text="Siril 没有打开图像或序列，请用“选目录…”按钮")
         else:
             self.lbl_target.configure(text=f"{self.target.label}")
 
@@ -361,6 +363,10 @@ class Plugin:
 
         暗弱优先 switches the whole seeding stage, not just the gates: a 2 sigma trail
         never clears a 3 sigma mask, so no later threshold can bring it back.
+
+        These two constructions are mirrored field by field by preset() in
+        tools/regress_trails.py, so the regression numbers are measured on exactly
+        what this window runs. Any change here needs the same change there.
         """
         if self.var_sens.get() == "暗弱优先":
             return M.Params.faint(sag_max=float(self.vars["sag"].get()) / 100.0,
