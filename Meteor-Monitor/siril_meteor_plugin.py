@@ -62,11 +62,17 @@ except ImportError:                     # some minimal python builds ship withou
     messagebox = None
     HAVE_TK = False
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 MAX_WORKERS = 3
 
 
 # ------------------------------------------------------------------------ targets
+
+# Everything meteor_scan.load_any() can read: FITS first, then whatever OpenCV
+# decodes. Same list as the "选目录" picker, so a folder of exported TIFFs is a
+# valid target exactly like a folder of FITS.
+IMAGE_EXTS = (".fit", ".fits", ".fts", ".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp")
+
 
 class Target:
     """What we are about to scan: a sequence, a single image, or a folder."""
@@ -250,7 +256,7 @@ class Plugin:
         pf.grid(row=2, column=0, sticky="we", **pad)
         pf.columnconfigure(1, weight=1)
         self.vars = {}
-        specs = [("minlen", "最短长度 px", 80, 1200, 320, 10),
+        specs = [("minlen", "最短长度 px", 80, 1200, 160, 10),
                  ("snr", "亮度（积分 SNR）", 20, 200, 45, 1),
                  ("sag", "最大弯曲 %", 0.5, 8.0, 3.0, 0.1)]
         for r, (key, label, lo, hi, dflt, step) in enumerate(specs):
@@ -271,15 +277,27 @@ class Plugin:
                   foreground="#888", wraplength=330, justify="left").grid(
             row=len(specs) + 1, column=0, columnspan=3, sticky="w", pady=(0, 0))
 
+        ttk.Label(pf, text="灵敏度", width=14).grid(row=len(specs) + 2, column=0,
+                                                    sticky="w", pady=(6, 0))
+        self.var_sens = tk.StringVar(value="标准")
+        ttk.Combobox(pf, textvariable=self.var_sens, state="readonly", width=14,
+                     values=("标准", "暗弱优先")).grid(row=len(specs) + 2, column=1,
+                                                       sticky="w", pady=(6, 0))
+        ttk.Label(pf, text="暗弱优先会整体降低门槛：2σ 的轨迹过不了 3σ 掩膜，"
+                           "后面怎么放宽都没用。只对线性原始帧用；8 位成品图上会多出噪声候选。",
+                  foreground="#888", wraplength=330, justify="left").grid(
+            row=len(specs) + 3, column=0, columnspan=3, sticky="w", pady=(2, 0))
+
         self.pb = ttk.Progressbar(frm, mode="determinate")
         self.pb.grid(row=3, column=0, sticky="we", **pad)
         self.lbl_status = ttk.Label(frm, text="就绪", foreground="#888")
         self.lbl_status.grid(row=3, column=0, sticky="e", padx=12)
 
-        cols = ("frame", "file", "len", "ang", "med", "cont")
+        cols = ("frame", "file", "len", "ang", "med", "cont", "w")
         self.tree = ttk.Treeview(frm, columns=cols, show="headings", height=12)
         for c, t, w in (("frame", "帧", 50), ("file", "文件", 300), ("len", "长度 px", 80),
-                        ("ang", "角度", 60), ("med", "中位 σ", 70), ("cont", "连续性", 70)):
+                        ("ang", "角度", 60), ("med", "中位 σ", 70),
+                        ("cont", "连续性", 70), ("w", "宽度 px", 70)):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="w" if c == "file" else "e")
         self.tree.grid(row=4, column=0, sticky="nsew", **pad)
@@ -324,16 +342,14 @@ class Plugin:
             self.lbl_target.configure(text=f"{self.target.label}")
 
     def pick_folder(self):
-        d = filedialog.askdirectory(title="选择 light 帧目录")
+        d = filedialog.askdirectory(title="选择图像目录")
         if not d:
             return
-        pats = ("*.fit", "*.fits", "*.fts")
-        files = []
-        for pat in pats:
-            files += [os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(pat[1:])]
+        files = [os.path.join(d, f) for f in os.listdir(d)
+                 if f.lower().endswith(IMAGE_EXTS)]
         files.sort()
         if not files:
-            messagebox.showwarning("Meteor Scan", "该目录没有 FITS 文件")
+            messagebox.showwarning("Meteor Scan", "该目录没有可读的图像文件")
             return
         self.target = Target("folder", f"目录 {os.path.basename(d)} · {len(files)} 张", files)
         self.lbl_target.configure(text=self.target.label)
@@ -341,6 +357,14 @@ class Plugin:
     # -- scan --------------------------------------------------------------
 
     def params(self):
+        """Detection parameters.
+
+        暗弱优先 switches the whole seeding stage, not just the gates: a 2 sigma trail
+        never clears a 3 sigma mask, so no later threshold can bring it back.
+        """
+        if self.var_sens.get() == "暗弱优先":
+            return M.Params.faint(sag_max=float(self.vars["sag"].get()) / 100.0,
+                                  snr_min=min(20.0, float(self.vars["snr"].get())))
         return M.Params(sigma=3.0,                       # seeding only, not a decision
                         cont_min=0.90,                   # fixed: not worth a knob
                         snr_min=float(self.vars["snr"].get()),
@@ -441,11 +465,60 @@ class Plugin:
             ang = float(np.degrees(np.arctan2(c["y2"] - c["y1"], c["x2"] - c["x1"])) % 180)
             item = self.tree.insert("", "end", values=(
                 i, name, f"{c['length_px']:.0f}", f"{ang:.0f}",
-                f"{c['med']:.1f}", f"{c['cont']:.2f}"))
+                f"{c['med']:.1f}", f"{c['cont']:.2f}", f"{c.get('width', 0):.1f}"))
             self.rows.append((i, c, r.get("path")))
 
+    # -- overlay -----------------------------------------------------------
+    # sirilpy exposes the display overlay: siril.overlay_add_polygon() draws on top of
+    # the image in Siril itself. Nothing is written to disk, and the user can toggle
+    # or clear it with the overlay button in the GUI. That is the answer to "let Siril
+    # draw it" — no need to shell out a marked copy of the frame.
+
+    def _cand_polygon(self, cand, pad=7.0, color=0xFFAA00FF, legend=None):
+        from sirilpy.models import FPoint, Polygon
+        x1, y1 = float(cand["x1"]), float(cand["y1"])
+        x2, y2 = float(cand["x2"]), float(cand["y2"])
+        dx, dy = x2 - x1, y2 - y1
+        n = max((dx * dx + dy * dy) ** 0.5, 1e-6)
+        nx, ny = -dy / n * pad, dx / n * pad
+        pts = [(x1 - nx, y1 - ny), (x2 - nx, y2 - ny),
+               (x2 + nx, y2 + ny), (x1 + nx, y1 + ny)]
+        return Polygon(points=[FPoint(float(x), float(y)) for x, y in pts],
+                       color=color, fill=False, legend=legend)
+
+    def _draw_candidates(self, cands, highlight=None):
+        """Draw every candidate on Siril's overlay; highlight one in red.
+
+        Coordinates are top-down image pixels, same as boxselect — verified by
+        cropping a candidate's own box and getting that feature back.
+        """
+        try:
+            self.siril.overlay_clear_polygons()
+        except Exception:                   # noqa: BLE001
+            return False
+        # Siril's own star overlay (the green dots and labels from findstar / Dynamic
+        # PSF) is cleared as well: the request was for our boxes only.
+        try:
+            self.siril.cmd("clearstar")
+        except Exception:                   # noqa: BLE001
+            pass
+        # keep the highlighted one inside the 200-polygon budget
+        if highlight is not None:
+            cands = [highlight] + [c for c in cands if c is not highlight]
+        for i, c in enumerate(cands[:200]):
+            sel = highlight is not None and c is highlight
+            try:
+                self.siril.overlay_add_polygon(self._cand_polygon(
+                    c, pad=9.0 if sel else 7.0,
+                    color=0xFF3322FF if sel else 0xFFAA00FF,
+                    legend=f"{i + 1}"))
+            except Exception as e:          # noqa: BLE001
+                self.lbl_status.configure(text=f"叠加失败：{e}")
+                return False
+        return True
+
     def overlay_all(self):
-        """Draw every candidate on a copy of the frame and open it in Siril."""
+        """Mark every candidate of this frame on Siril's own overlay."""
         if self.siril is None or not self.rows:
             messagebox.showinfo("Meteor Scan", "先跑一次扫描")
             return
@@ -455,12 +528,17 @@ class Plugin:
             return
         cands = [r[1] for r in self.rows if r[2] == path]
         try:
-            import tempfile
-            out = os.path.join(tempfile.gettempdir(),
-                               f"meteor_overlay_{os.path.basename(path)}.png")
-            M.overlay_candidates(path, cands, out)
-            self.siril.cmd("load", f'"{out}"')
-            self.lbl_status.configure(text=f"已叠加 {len(cands)} 条候选并打开（临时文件）")
+            cur = None
+            try:
+                cur = self.siril.get_image_filename()
+            except Exception:               # noqa: BLE001
+                cur = None
+            if not (cur and os.path.normcase(os.path.abspath(cur))
+                    == os.path.normcase(os.path.abspath(path))):
+                self.siril.cmd("load", f'"{path}"')
+            if self._draw_candidates(cands):
+                self.lbl_status.configure(
+                    text=f"已在 Siril 叠加层标出 {len(cands)} 条候选（不写文件）")
         except Exception as e:              # noqa: BLE001
             messagebox.showerror("Meteor Scan", f"叠加失败：\n{e}")
 
@@ -506,8 +584,7 @@ class Plugin:
         * the path must be quoted. Siril splits the command line on spaces and sirilpy
           joins arguments without quoting, so "load I:/DCIM/2026.08.12 英仙座流星雨/..."
           arrives as two arguments and Siril reports the folder as missing.
-        * boxselect is the only drawing a script can do, and its y runs bottom-up like
-          FITS, so the candidate's image row has to be flipped.
+        * boxselect takes top-down image coordinates, the same as the detector.
         """
         cur = None
         try:
@@ -533,7 +610,11 @@ class Plugin:
         y1 = int(max(cand["y1"], cand["y2"])) + pad
         w = max(30, x1 - x0)
         hh = max(30, y1 - y0)
-        y_sel = (h - 1 - y1) if h else y0      # flip to Siril's bottom-up rows
+        # No y flip: boxselect/crop use the same top-down rows as the detector.
+        # Verified by cropping a candidate's own box with siril-cli: the crop shows
+        # exactly that feature. The earlier flip (copied from the FITS CSV convention,
+        # where findstar reports bottom-up) put the box at the mirrored position.
+        y_sel = y0
         # boxselect rejects a box that leaves the frame, so clamp to the image
         if w_img:
             x0 = min(x0, max(0, w_img - 1))
@@ -545,6 +626,9 @@ class Plugin:
             self.siril.cmd("boxselect", str(x0), str(y_sel), str(max(1, w)), str(max(1, hh)))
         except Exception:                   # noqa: BLE001 - older siril may not have it
             pass
+        # mark the whole frame's candidates, the picked one in red
+        others = [r[1] for r in self.rows if r[2] == path]
+        self._draw_candidates(others, highlight=cand)
 
 
 def main():

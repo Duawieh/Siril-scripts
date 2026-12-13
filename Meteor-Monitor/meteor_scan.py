@@ -107,16 +107,57 @@ class Params:
     pad: int = 96             # reflect padding for the background model
     smooth: float = 1.0       # gaussian sigma before thresholding, binned px
     sigma: float = 3.5        # detection threshold, in units of the robust sigma
-    edge_top: int = 20
-    edge_bottom: int = 45
-    edge_left: int = 24
-    edge_right: int = 24
+    edge_top: int = 4         # Border band kept out of the Hough MASK only, binned px
+    edge_bottom: int = 4      # (4 = 16 original px). Not sensor specific. Every
+    edge_left: int = 4        # measurement (profile, flank, width, arc) still reads
+    edge_right: int = 4       # the full frame, so a meteor that leaves through an
+                              # edge is measured along its whole visible length.
+                              # These used to be 20/45/24/24, which hid 76% of
+                              # starfalls001. The diffuse corner patch the old bands
+                              # were hiding is now rejected by the flank gate in
+                              # detect_lines(). The result does not depend on the
+                              # band width: measured at 0, 2, 4, 6 and 8 binned px,
+                              # the faint preset finds the same 11 trails at every
+                              # width, and on all 600 lights it returns 1 candidate
+                              # at 0 and at 4 (a real satellite trail).
     max_gap: int = 3          # allowed gap between collinear segments, binned px
     dedup: int = 25
     med_min: float = 3.5      # median SNR along the candidate
     p10_min: float = 2.0      # 10th percentile SNR along the candidate
     cont_min: float = 0.90    # fraction of samples above 1.5 sigma
+
+    @classmethod
+    def faint(cls, **kw):
+        """Preset for dim trails: lower every gate, not just the seeding threshold.
+
+        Measured at min_len 160 on the nine pic_starfalls layers (truth in
+        tools/trail_truth.json): this preset finds all 11 gated trails plus the
+        aircraft band, with 0 other candidates. The standard preset finds 7 of the
+        11. The other 4 are below its brightness floor, not lost to an accident:
+        measured along the trail, their median is 2.2-3.6 sigma and their 10th
+        percentile 0.3-1.7 sigma, against gates of 3.5 and 2.0 (see "faint_only" in
+        the truth file).
+
+        Cost, on 600 deep-sky lights of one night: standard 0 candidates, this
+        preset 1, and that one is a real satellite trail (frame 0263). On the two
+        finished JPEGs: 8 -> 16 candidates, most of them noise, because an 8-bit
+        stretched composite has no Gaussian noise left for the gates to lean on.
+        Keep the standard preset for anything that is not a raw frame.
+
+        Do not lower sigma further. At 1.6 the mask fills with noise, the Hough
+        vote is satisfied by background, and the brightest meteor in the set
+        (starfalls004, 23 sigma) is lost.
+        """
+        d = dict(sigma=2.0, snr_min=20.0, cont_min=0.70, med_min=2.0, p10_min=0.8,
+                 width_max=5.0, sag_max=0.10, max_gap=10)
+        d.update(kw)
+        return cls(**d)
     snr_min: float = 45.0     # integrated SNR = med * sqrt(length)
+    width_max: float = 5.0    # ridge half width at half maximum, binned px.
+                              # A trail is 1-4 px here; a roof line or railing 6-30.
+                              # Measured, not guessed: the two real meteors in the test
+                              # stack come out at 3.5 and 4.0, the two building edges
+                              # above 5.
     sag_max: float | None = 0.03   # max sagitta / chord, None disables the arc gate
 
 
@@ -184,17 +225,33 @@ def background(b: np.ndarray, block: int, pad: int) -> np.ndarray:
 
 
 def residual(b: np.ndarray, p: Params) -> tuple[np.ndarray, float]:
-    """Background-subtracted, noise-normalised frame with sensor borders zeroed."""
+    """Background-subtracted, noise-normalised frame. Returns (clean, sigma).
+
+    The clean frame has NO border bands zeroed. detect_lines() zeroes the band on
+    its own copy for the Hough mask only and keeps this one for every measurement,
+    so a meteor that runs into the border is measured along its full length.
+    """
     r = b - background(b, p.block, p.pad)
     r = cv2.GaussianBlur(r, (0, 0), p.smooth)
     sig = 1.4826 * np.median(np.abs(r - np.median(r)))
     sig = float(sig) if sig > 0 else 1.0
-    nr = (r / sig).astype(np.float32)
-    nr[:p.edge_top, :] = 0
-    nr[-p.edge_bottom:, :] = 0
-    nr[:, :p.edge_left] = 0
-    nr[:, -p.edge_right:] = 0
-    return nr, sig
+    return (r / sig).astype(np.float32), sig
+
+
+def _masked(nr: np.ndarray, p: Params) -> np.ndarray:
+    """Copy of nr with the border bands zeroed, for seeding only."""
+    m = nr.copy()
+    # A zero-width band must be a no-op. `m[-0:]` is the WHOLE array, so a 0
+    # here used to zero the entire frame and the detector then found nothing.
+    if p.edge_top > 0:
+        m[:p.edge_top, :] = 0
+    if p.edge_bottom > 0:
+        m[-p.edge_bottom:, :] = 0
+    if p.edge_left > 0:
+        m[:, :p.edge_left] = 0
+    if p.edge_right > 0:
+        m[:, -p.edge_right:] = 0
+    return m
 
 
 def _profile(nr: np.ndarray, x1, y1, x2, y2):
@@ -205,6 +262,52 @@ def _profile(nr: np.ndarray, x1, y1, x2, y2):
     m = float(np.mean(v))
     return (float(np.median(v)), float(np.percentile(v, 10)), float(v.max()), m,
             float(np.std(v) / m) if m > 0 else 99.0, float(np.mean(v > 1.5)))
+
+
+def _ridge_width(nr: np.ndarray, x1, y1, x2, y2, band: int = 12, n: int = 60) -> float:
+    """Median half width at half maximum across the candidate, in binned pixels.
+
+    This is the one measurement that separates a trail from a building edge. Both are
+    long, straight and bright along their length; a trail is as wide as the PSF
+    (1-2 px here), a roof line or a railing is 5-30 px wide. Length, integrated SNR and
+    continuity all pass for the architecture — width does not.
+    """
+    h, w = nr.shape
+    d = np.array([x2 - x1, y2 - y1], float)
+    L = float(np.hypot(*d))
+    if L < 8:
+        return 99.0
+    ux, uy = d / L
+    vx, vy = -uy, ux
+    ts = np.linspace(0.1, 0.9, n)
+    widths = []
+    for t in ts:
+        cx = x1 + (x2 - x1) * t
+        cy = y1 + (y2 - y1) * t
+        offs = np.arange(-band, band + 0.5, 0.5)
+        # clip to w-1.001, not w-1: the bilinear tap below reads x0+1 / y0+1, and a
+        # sample pinned exactly on the last column made that read go out of bounds.
+        # This crashed on a real light whose candidate ended on the right border.
+        xs = np.clip(cx + offs * vx, 0, w - 1.001).astype(np.float32)
+        ys = np.clip(cy + offs * vy, 0, h - 1.001).astype(np.float32)
+        x0 = xs.astype(np.int32)
+        y0 = ys.astype(np.int32)
+        fx, fy = xs - x0, ys - y0
+        prof = (nr[y0, x0] * (1 - fx) * (1 - fy) + nr[y0, x0 + 1] * fx * (1 - fy)
+                + nr[y0 + 1, x0] * (1 - fx) * fy + nr[y0 + 1, x0 + 1] * fx * fy)
+        peak = float(prof.max())
+        if peak < 1.5:
+            continue
+        above = prof >= 0.5 * peak
+        # longest run of samples above half maximum, in pixels
+        best = cur = 0
+        for a in above:
+            cur = cur + 1 if a else 0
+            best = max(best, cur)
+        widths.append(best * 0.5)
+    if not widths:
+        return 99.0
+    return float(np.median(widths))
 
 
 def _merge_collinear(kept: list[dict], ang_tol: float = 6.0,
@@ -241,31 +344,178 @@ def _merge_collinear(kept: list[dict], ang_tol: float = 6.0,
     return merged
 
 
+def _refit_ridge(nr: np.ndarray, x1: float, y1: float, x2: float, y2: float,
+                 band: float = 2.0) -> tuple[float, float, float, float]:
+    """Re-centre a Hough segment on the ridge crest, within +-band px. Never extends it.
+
+    HoughLinesP returns integer endpoints on a 1 px grid. For a trail 2-3 px wide
+    whose peak is 3 sigma, a segment that runs 1-2 px beside the crest reads mostly
+    noise along its length, and the profile gates then reject a real trail. At each
+    station along the segment the brightest sample across +-band is found, and a
+    straight line is fitted through those offsets (intensity-weighted, clipped). The
+    endpoints keep their along-track position and only move perpendicular.
+
+    Returns the input unchanged when there are too few stations above 1.5 sigma.
+    """
+    h, w = nr.shape
+    dx, dy = x2 - x1, y2 - y1
+    L = float(np.hypot(dx, dy))
+    if L < 8.0:
+        return x1, y1, x2, y2
+    ux, uy = dx / L, dy / L
+    vx, vy = -uy, ux
+    n = max(int(round(L)), 12)
+    us = np.linspace(0.0, L, n, dtype=np.float32)
+    offs = np.arange(-band, band + 0.01, 0.5, dtype=np.float32)
+    cx = x1 + ux * us[:, None]
+    cy = y1 + uy * us[:, None]
+    xs = np.clip(cx + offs[None, :] * vx, 0.0, w - 1.001).astype(np.float32)
+    ys = np.clip(cy + offs[None, :] * vy, 0.0, h - 1.001).astype(np.float32)
+    x0 = xs.astype(np.int32)
+    y0 = ys.astype(np.int32)
+    fx, fy = xs - x0, ys - y0
+    prof = (nr[y0, x0] * (1 - fx) * (1 - fy) + nr[y0, x0 + 1] * fx * (1 - fy)
+            + nr[y0 + 1, x0] * (1 - fx) * fy + nr[y0 + 1, x0 + 1] * fx * fy)
+    idx = np.argmax(prof, axis=1)
+    pk = prof[np.arange(n), idx]
+    good = pk > 1.5
+    if int(good.sum()) < max(8, int(0.4 * n)):
+        return x1, y1, x2, y2
+    uu, vv, ww = us[good], offs[idx[good]], pk[good]
+    a = b = 0.0
+    for _ in range(2):
+        wgt = np.clip(ww, 0.1, 10.0)
+        sw = float(wgt.sum())
+        mu = float((wgt * uu).sum() / sw)
+        mv = float((wgt * vv).sum() / sw)
+        du = uu - mu
+        den = float((wgt * du * du).sum())
+        if den < 1e-6:
+            return x1, y1, x2, y2
+        a = float((wgt * du * (vv - mv)).sum() / den)
+        b = mv - a * mu
+        keep = np.abs(vv - (a * uu + b)) <= 1.25
+        if int(keep.sum()) < max(6, int(0.3 * n)):
+            break
+        uu, vv, ww = uu[keep], vv[keep], ww[keep]
+    v0 = float(np.clip(b, -band, band))
+    v1 = float(np.clip(a * L + b, -band, band))
+    return (float(np.clip(x1 + v0 * vx, 0.0, w - 1.0)),
+            float(np.clip(y1 + v0 * vy, 0.0, h - 1.0)),
+            float(np.clip(x2 + v1 * vx, 0.0, w - 1.0)),
+            float(np.clip(y2 + v1 * vy, 0.0, h - 1.0)))
+
+
+def _flank_max(nr: np.ndarray, x1, y1, x2, y2, inner: float = 5.0, outer: float = 10.0,
+               n: int = 32) -> float:
+    """Higher of the two side-flank medians, in sigma. 0.0 if both sides are at sky level.
+
+    At stations along the middle 80% of the segment, the median of `nr` is taken
+    `inner..outer` px to the left and to the right, perpendicular to the segment.
+    A trail sits on sky (about 0 on both sides). A diffuse patch that the
+    background model did not follow - measured: 1-2 sigma, bottom-right corner of
+    steeply vignetted lights - is high on BOTH sides, and a step edge on one. The
+    caller subtracts max(0, this) from the trail's own median.
+
+    Cost: a trail that really lies on nebulosity finer than the background block
+    loses exactly that background from its margin.
+    """
+    h, w = nr.shape
+    dx, dy = x2 - x1, y2 - y1
+    L = float(np.hypot(dx, dy))
+    if L < 4.0:
+        return 0.0
+    ux, uy = dx / L, dy / L
+    vx, vy = -uy, ux
+    ts = np.linspace(0.1, 0.9, n, dtype=np.float32)
+    offs = np.arange(inner, outer + 0.1, 1.0, dtype=np.float32)
+    cx = x1 + dx * ts[:, None]
+    cy = y1 + dy * ts[:, None]
+    out = []
+    for sgn in (-1.0, 1.0):
+        xs = np.rint(cx + sgn * offs[None, :] * vx).astype(np.int32)
+        ys = np.rint(cy + sgn * offs[None, :] * vy).astype(np.int32)
+        ok = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+        if np.any(ok):
+            out.append(float(np.median(nr[ys[ok], xs[ok]])))
+    return max(out) if out else 0.0
+
+
 def detect_lines(nr: np.ndarray, min_len: int, p: Params) -> list[dict]:
     """Hough on the thresholded residual, then continuity / SNR gating.
 
     The continuity gate is what separates a trail from a chain of stars: a real
     trail keeps ~all of its samples above the noise, a star chain does not.
+
+    Four things below are measured, not assumed (nine pic_starfalls layers, truth
+    in tools/trail_truth.json, and 600 deep-sky lights):
+
+    * Seeding and verification do not see the same frame. The Hough mask is built
+      from a copy with the border band zeroed, every gate reads `nr` itself. A
+      meteor that leaves through an edge is seeded by the part inside the frame
+      and measured along its whole visible length.
+    * The Hough transform runs twice, the second time on the point-mirrored mask.
+      With one pass the same trail came back whole at one band width and in two or
+      three pieces at another, everything else equal, and the pieces each failed
+      the SNR gate (it grows with sqrt(length)).
+    * Each segment is re-centred on the ridge before it is measured
+      (_refit_ridge, at most 2 px, never extended).
+    * Flank gate (_flank_max): a candidate whose own median is not at least
+      `med_min` above its brighter flank is rejected. This is what removes the
+      diffuse corner patch; without it, shrinking the border band costs 2-3 false
+      trails on the 600 lights.
     """
-    m = (nr > p.sigma).astype(np.uint8) * 255
-    lines = cv2.HoughLinesP(m, 1, np.pi / 720, threshold=max(int(min_len * 0.5), 10),
-                            minLineLength=min_len, maxLineGap=p.max_gap)
-    if lines is None:
+    m = (_masked(nr, p) > p.sigma).astype(np.uint8) * 255
+    thr = max(int(min_len * 0.5), 10)
+    found = []
+    ls = cv2.HoughLinesP(m, 1, np.pi / 720, threshold=thr,
+                         minLineLength=min_len, maxLineGap=p.max_gap)
+    if ls is not None:
+        found.append(np.asarray(ls).reshape(-1, 4))
+    # Second pass on the mirrored mask. cv2.flip(-1) maps (x, y) to (w-1-x, h-1-y).
+    h, w = m.shape
+    ls = cv2.HoughLinesP(cv2.flip(m, -1), 1, np.pi / 720, threshold=thr,
+                         minLineLength=min_len, maxLineGap=p.max_gap)
+    if ls is not None:
+        a = np.asarray(ls).reshape(-1, 4).copy()
+        a[:, [0, 2]] = (w - 1) - a[:, [0, 2]]
+        a[:, [1, 3]] = (h - 1) - a[:, [1, 3]]
+        found.append(a)
+    if not found:
         return []
     cand = []
-    for x1, y1, x2, y2 in np.asarray(lines).reshape(-1, 4):
-        ln = float(np.hypot(x2 - x1, y2 - y1))
+    for x1, y1, x2, y2 in np.vstack(found):
+        fx1, fy1, fx2, fy2 = float(x1), float(y1), float(x2), float(y2)
+        ln = float(np.hypot(fx2 - fx1, fy2 - fy1))
         if ln < min_len:
             continue
-        med, p10, mx, mean, cv_, cont = _profile(nr, x1, y1, x2, y2)
+        med, p10, mx, mean, cv_, cont = _profile(nr, fx1, fy1, fx2, fy2)
+        # Re-centre only segments that already carry some signal, and keep the
+        # result only when it did not lower the median (a bright star beside the
+        # trail would otherwise pull the segment onto itself).
+        if med >= p.med_min * 0.45 and cont >= 0.35:
+            rx1, ry1, rx2, ry2 = _refit_ridge(nr, fx1, fy1, fx2, fy2)
+            ln_r = float(np.hypot(rx2 - rx1, ry2 - ry1))
+            if ln_r >= min_len:
+                pr = _profile(nr, rx1, ry1, rx2, ry2)
+                if pr[0] >= med:
+                    fx1, fy1, fx2, fy2, ln = rx1, ry1, rx2, ry2, ln_r
+                    med, p10, mx, mean, cv_, cont = pr
         if med < p.med_min or p10 < p.p10_min or cont < p.cont_min:
             continue
         snr_int = med * np.sqrt(ln)
         if snr_int < p.snr_min:
             continue
-        cand.append(dict(length=ln, x1=int(x1), y1=int(y1), x2=int(x2), y2=int(y2),
+        flank = _flank_max(nr, fx1, fy1, fx2, fy2)
+        if med - max(0.0, flank) < p.med_min:
+            continue
+        wd = _ridge_width(nr, fx1, fy1, fx2, fy2) if p.width_max else 0.0
+        if p.width_max and wd > p.width_max:
+            continue
+        cand.append(dict(length=ln, x1=int(round(fx1)), y1=int(round(fy1)),
+                         x2=int(round(fx2)), y2=int(round(fy2)),
                          med=med, p10=p10, peak=mx, cv=cv_, cont=cont,
-                         snr_int=float(snr_int)))
+                         snr_int=float(snr_int), width=float(wd), flank=float(flank)))
     cand.sort(key=lambda c: -c["length"])
     kept: list[dict] = []
     for c in cand:
@@ -448,9 +698,15 @@ def selftest(path: str, length_px: int = 1500, amp_sigma: float = 8.0, binning: 
         print("FAIL - nothing detected. Lower --amp / check the edge masks.")
         return 1
     best = max(cands, key=lambda c: c["length"])
-    err1 = np.hypot(best["x1"] * binning - x1, best["y1"] * binning - y1)
-    err2 = np.hypot(best["x2"] * binning - x2, best["y2"] * binning - y2)
-    err = min(err1, err2)
+    # A segment has no direction: the mirrored Hough pass returns trails reversed.
+    # Score both pairings by the WORST of the two endpoints, then keep the better
+    # pairing. (The old min(err1, err2) compared same-order endpoints only and
+    # passed when ONE endpoint was close, failed when the segment came back reversed.)
+    bx1, by1, bx2, by2 = (best["x1"] * binning, best["y1"] * binning,
+                          best["x2"] * binning, best["y2"] * binning)
+    err_fwd = max(np.hypot(bx1 - x1, by1 - y1), np.hypot(bx2 - x2, by2 - y2))
+    err_rev = max(np.hypot(bx2 - x1, by2 - y1), np.hypot(bx1 - x2, by1 - y2))
+    err = min(err_fwd, err_rev)
     ok = best["length"] * binning > 0.8 * L and err < 0.15 * L
     print(f"detected: len={best['length'] * binning:.0f} px  med={best['med']:.1f} sigma  "
           f"endpoint error={err:.0f} px")
@@ -616,9 +872,15 @@ def overlay_candidates(path: str, cands: list[dict], out_png: str, max_n: int = 
         cv2.circle(vis, p2, 18, (60, 60, 255), 2, cv2.LINE_AA)
         cv2.putText(vis, str(i + 1), (p1[0] + 22, p1[1] - 10),
                     cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 255), 3, cv2.LINE_AA)
-    scale = min(1.0, 2400.0 / vis.shape[1])
-    if scale < 1.0:
-        vis = cv2.resize(vis, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-    cv2.imwrite(out_png, vis)
+    # JPEG, not PNG: the overlay exists to be looked at, and a 24 MB lossless PNG per
+    # click is not worth it. Depth of the source is unaffected — this is a display copy.
+    # cv2.imwrite cannot write a non-ASCII path on Windows either — it returns False and
+    # says nothing, which reads exactly like "the file was never created".
+    ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    if not ok:
+        raise IOError("PNG encoding failed")
+    buf.tofile(out_png)
+    if not os.path.isfile(out_png):
+        raise IOError(f"could not write {out_png}")
     return out_png
 

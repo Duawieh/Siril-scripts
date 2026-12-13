@@ -33,8 +33,11 @@ Faithfulness notes
 from __future__ import annotations
 
 import argparse
+import csv
 import os
+import subprocess
 import sys
+import tempfile
 
 import numpy as np
 import cv2
@@ -289,16 +292,24 @@ def find_stars_native(path, ksigma=1.0, radius=5, roundness=0.5, max_r=1.0,
     The exe prints key=value lines and (optionally) a CSV; the CSV is read back so the
     results are identical in shape to the pure-Python path.
     """
-    import csv
-    import subprocess
-    import tempfile
-
     exe = exe or native_exe()
     if not exe:
         raise FileNotFoundError("mmdetect.exe not built (see native/build.bat)")
     tmp = tempfile.NamedTemporaryFile(suffix=".csv", delete=False)
     tmp.close()
-    args = [exe, "--image", os.path.abspath(path), "--csv", tmp.name,
+    try:
+        return _run_native(exe, path, tmp.name, ksigma, radius, roundness, max_r,
+                           iters, use_gpu, cfa)
+    finally:
+        try:
+            os.unlink(tmp.name)          # leaked one file per call before: the exe path
+        except OSError:                  # raised before we ever reached the unlink
+            pass
+
+
+def _run_native(exe, path, csv_path, ksigma, radius, roundness, max_r, iters,
+                use_gpu, cfa):
+    args = [exe, "--image", os.path.abspath(path), "--csv", csv_path,
             "--radius", str(int(radius)), "--sigma", str(float(ksigma)),
             "--roundness", str(float(roundness)), "--max-r", str(float(max_r)),
             "--iters", str(int(iters)), "--gpu" if use_gpu else "--cpu"]
@@ -320,7 +331,7 @@ def find_stars_native(path, ksigma=1.0, radius=5, roundness=0.5, max_r=1.0,
         raise RuntimeError(err.strip() or f"{exe} exited {proc.returncode}")
 
     stars = []
-    with open(tmp.name, encoding="utf-8") as fh:
+    with open(csv_path, encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
             stars.append(dict(x=float(row["x"]), y=float(row["y"]),
                               A=float(row["A"]),
@@ -331,7 +342,6 @@ def find_stars_native(path, ksigma=1.0, radius=5, roundness=0.5, max_r=1.0,
                               rmse=float(row["rmse"]),
                               r=1.0 / max(float(row["ratio"]), 1e-6),
                               s_est=0.0))
-    os.unlink(tmp.name)
     m = dict(noise=float(meta.get("noise", 0) or 0),
              median=float(meta.get("median", 0) or 0),
              threshold=float(meta.get("threshold", 0) or 0),
