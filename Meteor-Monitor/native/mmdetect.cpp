@@ -13,6 +13,14 @@
 //   mmdetect.exe --image frame.fit --radius 5 --roundness 0.5 --csv out.csv
 #include "common.h"
 
+// stb_image decodes JPEG/PNG/TIFF/BMP so this exe is not limited to FITS. Single
+// header, public domain, no build dependency.
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_HDR
+#define STBI_NO_PIC
+#define STBI_NO_PNM
+#include "stb_image.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -36,6 +44,7 @@ struct Fits {
     std::string bayer, roworder;
     int bitpix = 0;
     bool ok = false;
+    const char* kind = "fits";
 };
 
 // FITS is big-endian; x86 is little-endian, so every element needs a byte swap.
@@ -144,6 +153,44 @@ static bool read_fits(const char* path, Fits& f, std::string& err) {
     f.W = W; f.H = H; f.px.swap(out);
     f.bayer = bayer; f.roworder = roworder; f.bitpix = bitpix;
     f.ok = true;
+    return true;
+}
+
+// ------------------------------------------------------------------ raster input
+// Anything stb_image can decode. 16-bit PNG/TIFF stays 16-bit; 8-bit JPEG becomes
+// 8-bit, which is a lossy input for a noise model but is what the user has.
+static bool read_image_stb(const char* path, Fits& f, std::string& err) {
+    int w = 0, h = 0, n = 0;
+    const bool wide = stbi_is_16_bit(path) != 0;
+    std::vector<float> buf;
+    if (wide) {
+        unsigned short* d = stbi_load_16(path, &w, &h, &n, 0);
+        if (!d) { err = stbi_failure_reason(); return false; }
+        const size_t npx = (size_t)w * h * n;
+        buf.resize(npx);
+        for (size_t i = 0; i < npx; i++) buf[i] = (float)d[i];
+        stbi_image_free(d);
+    } else {
+        unsigned char* d = stbi_load(path, &w, &h, &n, 0);
+        if (!d) { err = stbi_failure_reason(); return false; }
+        const size_t npx = (size_t)w * h * n;
+        buf.resize(npx);
+        for (size_t i = 0; i < npx; i++) buf[i] = (float)d[i];
+        stbi_image_free(d);
+    }
+    if (w <= 0 || h <= 0) { err = "empty image"; return false; }
+    std::vector<float> out((size_t)w * h);
+    const int planes = (n >= 3) ? 3 : 1;
+    for (size_t i = 0; i < out.size(); i++) {
+        float s = 0.f;
+        for (int c = 0; c < planes; c++) s += buf[i * n + c];
+        out[i] = s / (float)planes;
+    }
+    f.W = w; f.H = h; f.px.swap(out);
+    f.bayer.clear(); f.roworder.clear();
+    f.bitpix = wide ? 16 : 8;
+    f.ok = true;
+    f.kind = wide ? "image16" : "image8";
     return true;
 }
 
@@ -386,8 +433,12 @@ int main(int argc, char** argv) {
     Fits f;
     std::string err;
     if (!read_fits(image.c_str(), f, err)) {
-        fprintf(stderr, "error: %s: %s\n", image.c_str(), err.c_str());
-        return 1;
+        std::string err2;
+        if (!read_image_stb(image.c_str(), f, err2)) {
+            fprintf(stderr, "error: %s: not FITS (%s) and not a readable image (%s)\n",
+                    image.c_str(), err.c_str(), err2.c_str());
+            return 1;
+        }
     }
     const int H = f.H, W = f.W;
 
@@ -485,6 +536,7 @@ int main(int argc, char** argv) {
     };
     printf("image=%s\n", image.c_str());
     printf("shape=%dx%d\n", W, H);
+    printf("kind=%s\n", f.kind);
     printf("cfa=%d\n", cfa ? 1 : 0);
     printf("noise=%.4f\n", sig);
     printf("median=%.4f\n", med);

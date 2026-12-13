@@ -306,14 +306,18 @@ def find_stars_native(path, ksigma=1.0, radius=5, roundness=0.5, max_r=1.0,
         args.append("--cfa-on")
     elif cfa is False:
         args.append("--cfa-off")
-    proc = subprocess.run(args, capture_output=True, text=True)
+    # bytes, not text: the exe prints the path in the console codepage (GBK on a
+    # Chinese Windows), and decoding that as UTF-8 raises before we ever parse it
+    proc = subprocess.run(args, capture_output=True)
+    out = proc.stdout.decode("utf-8", "replace")
+    err = proc.stderr.decode("utf-8", "replace")
     meta = {}
-    for line in proc.stdout.splitlines():
+    for line in out.splitlines():
         if "=" in line:
             k, _, v = line.partition("=")
             meta[k.strip()] = v.strip()
     if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or f"{exe} exited {proc.returncode}")
+        raise RuntimeError(err.strip() or f"{exe} exited {proc.returncode}")
 
     stars = []
     with open(tmp.name, encoding="utf-8") as fh:
@@ -335,6 +339,7 @@ def find_stars_native(path, ksigma=1.0, radius=5, roundness=0.5, max_r=1.0,
                     int(meta.get("shape", "0x0").split("x")[0])),
              candidates=int(meta.get("candidates", 0) or 0),
              cfa=meta.get("cfa") == "1",
+             kind=meta.get("kind", "fits"),
              device=meta.get("device", "cpu"),
              backend="native",
              ms=dict(read=float(meta.get("ms_read", 0) or 0),

@@ -597,3 +597,28 @@ if __name__ == "__main__":
         print("       meteor_scan.py selftest <one .fit>")
         sys.exit(0)
     sys.exit(main())
+
+def overlay_candidates(path: str, cands: list[dict], out_png: str, max_n: int = 400) -> str:
+    """Write a display copy of the frame with every candidate drawn on it.
+
+    Siril can only draw a selection box from a script, one at a time, so a picture with
+    all candidates marked is the practical way to eyeball a scan. The stretch is for
+    display only; the geometry is untouched.
+    """
+    import cv2
+    a = load_any(path, 1)[0]
+    vis = cv2.cvtColor(_stretch(a), cv2.COLOR_GRAY2BGR)
+    for i, c in enumerate(cands[:max_n]):
+        p1 = (int(c["x1"]), int(c["y1"]))
+        p2 = (int(c["x2"]), int(c["y2"]))
+        cv2.line(vis, p1, p2, (60, 60, 255), 3, cv2.LINE_AA)
+        cv2.circle(vis, p1, 18, (60, 60, 255), 2, cv2.LINE_AA)
+        cv2.circle(vis, p2, 18, (60, 60, 255), 2, cv2.LINE_AA)
+        cv2.putText(vis, str(i + 1), (p1[0] + 22, p1[1] - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 255), 3, cv2.LINE_AA)
+    scale = min(1.0, 2400.0 / vis.shape[1])
+    if scale < 1.0:
+        vis = cv2.resize(vis, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    cv2.imwrite(out_png, vis)
+    return out_png
+

@@ -3,3 +3,8 @@ __pycache__/
 *.pyo
 .workbuddy/
 *.npy
+
+# native build artefacts
+Meteor-Monitor/native/build.log
+Meteor-Monitor/native/*.obj
+Meteor-Monitor/native/tmpxft_*

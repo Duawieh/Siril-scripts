@@ -285,6 +285,9 @@ class Plugin:
         self.tree.grid(row=4, column=0, sticky="nsew", **pad)
         self.tree.bind("<Double-1>", lambda e: self.open_selected())
 
+        self.btn_overlay = ttk.Button(frm, text="叠加全部候选", command=self.overlay_all)
+        self.btn_overlay.grid(row=6, column=0, sticky="w", padx=8, pady=3)
+
         self.btn_stars = ttk.Button(frm, text="星表（findstar 移植版）", command=self.open_star_window)
         self.btn_stars.grid(row=5, column=0, sticky="w", padx=8, pady=3)
         if not HAVE_SIRIL or self.siril is None:
@@ -441,6 +444,26 @@ class Plugin:
                 f"{c['med']:.1f}", f"{c['cont']:.2f}"))
             self.rows.append((i, c, r.get("path")))
 
+    def overlay_all(self):
+        """Draw every candidate on a copy of the frame and open it in Siril."""
+        if self.siril is None or not self.rows:
+            messagebox.showinfo("Meteor Scan", "先跑一次扫描")
+            return
+        path = self.rows[0][2]
+        if not path or not os.path.isfile(path):
+            messagebox.showwarning("Meteor Scan", "找不到该帧文件")
+            return
+        cands = [r[1] for r in self.rows if r[2] == path]
+        try:
+            import tempfile
+            out = os.path.join(tempfile.gettempdir(),
+                               f"meteor_overlay_{os.path.basename(path)}.png")
+            M.overlay_candidates(path, cands, out)
+            self.siril.cmd("load", f'"{out}"')
+            self.lbl_status.configure(text=f"已叠加 {len(cands)} 条候选并打开（临时文件）")
+        except Exception as e:              # noqa: BLE001
+            messagebox.showerror("Meteor Scan", f"叠加失败：\n{e}")
+
     def open_star_window(self):
         try:
             from starwindow import StarWindow
@@ -461,14 +484,67 @@ class Plugin:
         if not sel or self.siril is None:
             return
         idx = self.tree.index(sel[0])
+        if idx >= len(self.rows):           # tree and rows can drift apart mid-scan
+            return
         i, cand, path = self.rows[idx]
         if path is None:
             messagebox.showinfo("Meteor Scan", "该帧没有对应文件，无法在 Siril 中打开")
             return
+        if not os.path.isfile(path):
+            messagebox.showwarning("Meteor Scan", f"文件已不在这里：\n{path}")
+            return
         try:
-            self.siril.cmd("load", path)
+            self._open_and_mark(path, cand)
         except Exception as e:              # noqa: BLE001
-            messagebox.showerror("Meteor Scan", f"无法打开：\n{e}")
+            messagebox.showerror("Meteor Scan", f"无法打开：\n{e}\n\n{path}")
+
+    def _open_and_mark(self, path, cand):
+        """Load the frame if needed, then box the candidate so it shows up in Siril.
+
+        Two things this has to get right:
+
+        * the path must be quoted. Siril splits the command line on spaces and sirilpy
+          joins arguments without quoting, so "load I:/DCIM/2026.08.12 英仙座流星雨/..."
+          arrives as two arguments and Siril reports the folder as missing.
+        * boxselect is the only drawing a script can do, and its y runs bottom-up like
+          FITS, so the candidate's image row has to be flipped.
+        """
+        cur = None
+        try:
+            cur = self.siril.get_image_filename()
+        except Exception:                   # noqa: BLE001
+            cur = None
+        same = bool(cur) and (os.path.normcase(os.path.abspath(cur))
+                              == os.path.normcase(os.path.abspath(path)))
+        if not same:
+            self.siril.cmd("load", f'"{path}"')
+
+        try:
+            hdr = self.siril.get_image_fits_header("dict") or {}
+            h = int(hdr.get("NAXIS2", 0) or 0)
+            w_img = int(hdr.get("NAXIS1", 0) or 0)
+        except Exception:                   # noqa: BLE001
+            h = w_img = 0
+
+        pad = 15
+        x0 = max(0, int(min(cand["x1"], cand["x2"])) - pad)
+        x1 = int(max(cand["x1"], cand["x2"])) + pad
+        y0 = max(0, int(min(cand["y1"], cand["y2"])) - pad)
+        y1 = int(max(cand["y1"], cand["y2"])) + pad
+        w = max(30, x1 - x0)
+        hh = max(30, y1 - y0)
+        y_sel = (h - 1 - y1) if h else y0      # flip to Siril's bottom-up rows
+        # boxselect rejects a box that leaves the frame, so clamp to the image
+        if w_img:
+            x0 = min(x0, max(0, w_img - 1))
+            w = min(w, w_img - x0)
+        if h:
+            y_sel = min(max(0, y_sel), max(0, h - 1))
+            hh = min(hh, h - y_sel)
+        try:
+            self.siril.cmd("boxselect", str(x0), str(y_sel), str(max(1, w)), str(max(1, hh)))
+        except Exception:                   # noqa: BLE001 - older siril may not have it
+            pass
 
 
 def main():
