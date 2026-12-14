@@ -20,6 +20,15 @@ Design notes
   thread via root.after(). Closing the window while scanning is safe.
 * Read-only: nothing is written back to Siril, so no image_lock() and no undo
   pollution.
+* Two scopes. "仅单帧" runs the detector on every frame on its own; a few false
+  candidates on a single frame are the user's to untick. "应用到序列" adds
+  meteor_scan.filter_sequence(): a candidate that reads again at the same spot
+  in the adjacent frame is a fixed feature (roof edge, laser, glow) and one that
+  continues along its ray in the adjacent frame is a satellite or a plane. Only
+  t-1 and t+1 are consulted, never anything further, so two meteors at the same
+  place in different nights both survive. Removed rows stay in the table, greyed
+  out and unchecked, so a wrongly removed one is a click away.
+* Every row has a keep mark. Export writes the checked rows to CSV and JSON.
 
 Place next to meteor_scan.py:
     %APPDATA%\\siril\\scripts\\siril_meteor_plugin.py
@@ -34,6 +43,9 @@ import sys
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+import csv
+import dataclasses
+import json
 
 import numpy as np
 
@@ -62,8 +74,12 @@ except ImportError:                     # some minimal python builds ship withou
     messagebox = None
     HAVE_TK = False
 
-VERSION = "0.1.2"
+VERSION = "0.2.0"
 MAX_WORKERS = 3
+# Candidates removed by the sequence filter are kept in the table, unchecked and
+# greyed, so a wrongly removed meteor is one click away. This colour is used for
+# both the tag text and the row.
+SEQ_REMOVED_FG = "#888888"
 
 
 # ------------------------------------------------------------------------ targets
@@ -130,7 +146,10 @@ def scan_one(job):
     must not abort a 600-frame scan."""
     i, path, min_len_px, params = job
     try:
-        return i, M.scan_frame(path, min_len_px, params)
+        prep = M.prepare_frame(path, params)
+        r = M.scan_frame(path, min_len_px, params, prep=prep)
+        r["nr"] = prep["nr"]
+        return i, r
     except Exception as e:              # noqa: BLE001
         return i, dict(path=path, sigma=0.0, candidates=[], error=f"{type(e).__name__}: {e}")
 
@@ -138,18 +157,15 @@ def scan_one(job):
 def scan_frame_array(job):
     """Fallback worker: pixel data handed over by Siril (FITSEQ / SER)."""
     i, arr, min_len_px, params = job
-    a = np.asarray(arr, dtype=np.float32)
-    if a.ndim == 3:
-        a = a.reshape(a.shape[0], a.shape[1], -1).mean(axis=2)
-    b = M.bin_array(a, params.binning)
-    nr, sig = M.residual(b, params)
+    prep = M.prepare_array(arr, params)
+    nr, sig = prep["nr"], prep["sigma"]
     min_len = max(int(round(min_len_px / params.binning)), 8)
     cands = M.detect_lines(nr, min_len, params)
     for c in cands:
         c["length_px"] = c["length"] * params.binning
         for k in ("x1", "y1", "x2", "y2"):
             c[k] *= params.binning
-    return i, dict(path=None, sigma=sig, candidates=cands)
+    return i, dict(path=None, sigma=sig, candidates=cands, nr=nr)
 
 
 # ----------------------------------------------------------------------------- UI
@@ -187,7 +203,10 @@ class Plugin:
         self.target: Target | None = None
         self.cancel = threading.Event()
         self.q: queue.Queue = queue.Queue()
-        self.rows: list[dict] = []
+        self.rows: list[tuple] = []       # (frame idx, cand, path, tree item id)
+        self.keep: dict[str, bool] = {}   # tree item id -> checked
+        self._results: dict[int, dict] = {}
+        self._n_seq_removed = 0
         self.failed: list[str] = []
         self.warned: list[str] = []
         self.busy = False
@@ -252,6 +271,8 @@ class Plugin:
         self.chk_top.pack(side="right")
         self._toggle_top()
 
+        self._seq_hint_shown = False
+
         pf = ttk.LabelFrame(frm, text="参数", padding=6)
         pf.grid(row=2, column=0, sticky="we", **pad)
         pf.columnconfigure(1, weight=1)
@@ -290,31 +311,65 @@ class Plugin:
                   foreground="#888", wraplength=660, justify="left").grid(
             row=len(specs) + 3, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
+        ttk.Label(pf, text="应用范围", width=14).grid(row=len(specs) + 4, column=0,
+                                                    sticky="w", pady=(6, 0))
+        self.var_mode = tk.StringVar(value="仅单帧")
+        self.cmb_mode = ttk.Combobox(pf, textvariable=self.var_mode, state="readonly", width=14,
+                                     values=("仅单帧", "应用到序列"))
+        self.cmb_mode.grid(row=len(specs) + 4, column=1, sticky="w", pady=(6, 0))
+        self.cmb_mode.bind("<<ComboboxSelected>>", self._on_mode_change)
+        self.lbl_mode_hint = ttk.Label(
+            pf, text="仅单帧：每张图独立检测，适合精选图层或人工挑出的合集；少量误报可手工取消勾选。"
+                     "应用到序列：剔除相邻帧同位置重复的静止信号（地景、激光、辉光）和沿射线延续的"
+                     "信号（卫星、飞机、飞鸟）。只看相邻两帧，不会误删同一位置只出现一次的流星。",
+            foreground="#888", wraplength=660, justify="left")
+        self.lbl_mode_hint.grid(row=len(specs) + 5, column=0, columnspan=3, sticky="w", pady=(2, 0))
+
         self.pb = ttk.Progressbar(frm, mode="determinate")
         self.pb.grid(row=3, column=0, sticky="we", **pad)
         self.lbl_status = ttk.Label(frm, text="就绪", foreground="#888")
         self.lbl_status.grid(row=3, column=0, sticky="e", padx=12)
 
-        cols = ("frame", "file", "len", "ang", "med", "cont", "w")
+        cols = ("keep", "frame", "file", "len", "ang", "med", "cont", "w", "seq")
         self.tree = ttk.Treeview(frm, columns=cols, show="headings", height=12)
-        for c, t, w in (("frame", "帧", 50), ("file", "文件", 300), ("len", "长度 px", 80),
-                        ("ang", "角度", 60), ("med", "中位 σ", 70),
-                        ("cont", "连续性", 70), ("w", "宽度 px", 70)):
+        for c, t, w in (("keep", "保留", 44), ("frame", "帧", 50), ("file", "文件", 300),
+                        ("len", "长度 px", 80), ("ang", "角度", 60), ("med", "中位 σ", 70),
+                        ("cont", "连续性", 70), ("w", "宽度 px", 70), ("seq", "序列判定", 90)):
             self.tree.heading(c, text=t)
-            self.tree.column(c, width=w, anchor="w" if c == "file" else "e")
+            self.tree.column(c, width=w, minwidth=w, stretch=(c == "file"),
+                             anchor="center" if c in ("keep", "seq") else ("w" if c == "file" else "e"))
         self.tree.grid(row=4, column=0, sticky="nsew", **pad)
         self.tree.bind("<Double-1>", lambda e: self.open_selected())
+        # single click on the first column toggles the keep mark
+        self.tree.bind("<Button-1>", self._on_tree_click)
 
-        self.btn_overlay = ttk.Button(frm, text="叠加全部候选", command=self.overlay_all)
-        self.btn_overlay.grid(row=6, column=0, sticky="w", padx=8, pady=3)
+        bar2 = ttk.Frame(frm)
+        bar2.grid(row=5, column=0, sticky="we", **pad)
+        self.btn_sel_all = ttk.Button(bar2, text="全选", command=lambda: self._set_all_keep(True))
+        self.btn_sel_all.pack(side="left")
+        self.btn_sel_none = ttk.Button(bar2, text="全不选", command=lambda: self._set_all_keep(False))
+        self.btn_sel_none.pack(side="left", padx=4)
+        self.btn_sel_pass = ttk.Button(bar2, text="仅选通过项",
+                                       command=lambda: self._set_all_keep(None))
+        self.btn_sel_pass.pack(side="left")
+        self.var_show_removed = tk.BooleanVar(value=True)
+        self.chk_show_removed = ttk.Checkbutton(
+            bar2, text="显示被序列过滤剔除的项", variable=self.var_show_removed,
+            command=self._apply_filter)
+        self.chk_show_removed.pack(side="left", padx=12)
+        self.btn_export = ttk.Button(bar2, text="导出勾选项…", command=self.export_selected)
+        self.btn_export.pack(side="right")
+
+        self.btn_overlay = ttk.Button(frm, text="叠加勾选候选", command=self.overlay_all)
+        self.btn_overlay.grid(row=7, column=0, sticky="w", padx=8, pady=3)
 
         self.btn_stars = ttk.Button(frm, text="星表（findstar 移植版）", command=self.open_star_window)
-        self.btn_stars.grid(row=5, column=0, sticky="w", padx=8, pady=3)
+        self.btn_stars.grid(row=6, column=0, sticky="w", padx=8, pady=3)
         if not HAVE_SIRIL or self.siril is None:
             self.btn_stars.configure(state="disabled")
 
         self.btn_open = ttk.Button(frm, text="在 Siril 中打开所选", command=self.open_selected)
-        self.btn_open.grid(row=5, column=0, sticky="e", **pad)
+        self.btn_open.grid(row=6, column=0, sticky="e", **pad)
         if not HAVE_SIRIL or self.siril is None:
             self.btn_open.configure(state="disabled")
 
@@ -384,10 +439,16 @@ class Plugin:
             return
         p = self.params()
         min_len = float(self.vars["minlen"].get())
+        seq_mode = self.var_mode.get() == "应用到序列"
+        if seq_mode and self.target.kind == "image":
+            messagebox.showwarning("Meteor Scan", "当前只有一张图，序列过滤需要至少两帧。请改用“仅单帧”。")
+            return
         self.tree.delete(*self.tree.get_children())
         self.rows.clear()
         self.failed.clear()
         self.warned.clear()
+        self.keep: dict[str, bool] = {}
+        self._results: dict[int, dict] = {}
         self.busy = True
         self.cancel.clear()
         self.btn_scan.configure(state="disabled")
@@ -427,25 +488,37 @@ class Plugin:
         threading.Thread(target=work, daemon=True).start()
         self.root.after(80, self._poll)
 
+    def _on_mode_change(self, _event=None):
+        mode = self.var_mode.get()
+        self.lbl_mode_hint.configure(
+            text=("仅单帧：每张图独立检测，适合精选图层或人工挑出的合集；少量误报可手工取消勾选。"
+                  "应用到序列：剔除相邻帧同位置重复的静止信号（地景、激光、辉光）和沿射线延续的"
+                  "信号（卫星、飞机、飞鸟）。只看相邻两帧，不会误删同一位置只出现一次的流星。"
+                  if mode == "仅单帧" else
+                  "应用到序列：剔除相邻帧同位置重复的静止信号（地景、激光、辉光）和沿射线延续的"
+                  "信号（卫星、飞机、飞鸟）。只看相邻两帧，不会误删同一位置只出现一次的流星。"
+                  "被剔除项保留在表中（灰色、默认不勾选），可随时勾回。"))
+        # the mode only matters once results exist: a finished scan cannot be
+        # re-filtered without the residuals, so tell the user to rescan.
+        if self.rows:
+            self.lbl_status.configure(text="应用范围已更改，请重新扫描以生效")
+
     def _poll(self):
         try:
             while True:
                 msg = self.q.get_nowait()
                 if msg[0] == "row":
                     _, i, r, done = msg
+                    self._results[i] = r
                     self._add_rows(i, r)
                     self.pb.configure(value=done)
                 elif msg[0] == "done":
                     self.busy = False
                     self.btn_scan.configure(state="normal")
                     self.btn_stop.configure(state="disabled")
-                    hits = len({row[0] for row in self.rows})
-                    msg = f"完成：{hits} 帧有候选" if hits else "完成：没有候选"
-                    if self.failed:
-                        msg += f"；{len(self.failed)} 帧读取失败"
-                    if self.warned:
-                        msg += f"；{len(self.warned)} 帧是 8 位位图（噪声模型失配，仅供参考）"
-                    self.lbl_status.configure(text=msg)
+                    if self.var_mode.get() == "应用到序列" and not self.cancel.is_set():
+                        self._run_sequence_filter()
+                    self._finish_status()
                     return
                 elif msg[0] == "error":
                     self.busy = False
@@ -458,6 +531,57 @@ class Plugin:
         if self.busy:
             self.root.after(80, self._poll)
 
+    def _run_sequence_filter(self):
+        """filter_sequence() on everything the scan found, then re-populate the table.
+
+        scan_one() hands back the residual of every frame that has candidates; the
+        neighbours of those frames are loaded here (a few per night), on the main
+        thread, which takes a second and keeps the code simple.
+        """
+        if not self._results:
+            return
+        p = self.params()
+        cands = {i: r["candidates"] for i, r in self._results.items() if r["candidates"]}
+        nrs = {i: r["nr"] for i, r in self._results.items() if r.get("nr") is not None}
+        n_total = len(self.target)
+        paths = self.target.paths
+        for j in {i for c in cands for i in (c - 1, c + 1)}:
+            if j in nrs or not (0 <= j < n_total):
+                continue
+            try:
+                if paths:
+                    nrs[j] = M.prepare_frame(paths[j], p)["nr"]
+                elif self.siril is not None:
+                    arr = self.siril.get_seq_frame_pixeldata(self.target.frames[j], preview=False)
+                    nrs[j] = M.prepare_array(arr, p)["nr"]
+            except Exception:               # noqa: BLE001 - an unreadable neighbour is skipped
+                pass
+        try:
+            n = M.filter_sequence(cands, lambda i: nrs.get(i), p)
+        except Exception as e:              # noqa: BLE001
+            self.lbl_status.configure(text=f"序列过滤失败：{e}")
+            return
+        # Rebuild the rows from the (now annotated) results.
+        self.tree.delete(*self.tree.get_children())
+        self.rows.clear()
+        self.keep.clear()
+        for i in sorted(self._results):
+            self._add_rows(i, self._results[i])
+        self._n_seq_removed = n
+
+    def _finish_status(self):
+        hits = len({row[0] for row in self.rows})
+        n_kept = sum(1 for k in self.keep.values() if k)
+        n_rm = sum(1 for row in self.rows if row[1].get("seq"))
+        msg = f"完成：{hits} 帧有候选" if hits else "完成：没有候选"
+        if self.var_mode.get() == "应用到序列" and n_rm:
+            msg += f"；序列过滤剔除 {n_rm} 条，保留 {n_kept} 条（可勾回）"
+        if self.failed:
+            msg += f"；{len(self.failed)} 帧读取失败"
+        if self.warned:
+            msg += f"；{len(self.warned)} 帧是 8 位位图（噪声模型失配，仅供参考）"
+        self.lbl_status.configure(text=msg)
+
     def _add_rows(self, i, r):
         if r.get("warn"):
             self.warned.append(os.path.basename(r.get("path") or "?"))
@@ -469,10 +593,98 @@ class Plugin:
         name = os.path.basename(r["path"]) if r.get("path") else f"frame {i}"
         for c in r["candidates"]:
             ang = float(np.degrees(np.arctan2(c["y2"] - c["y1"], c["x2"] - c["x1"])) % 180)
+            seq = c.get("seq") or ""
+            tag = {"static": "静止", "ray": "连续轨迹"}.get(seq, "")
             item = self.tree.insert("", "end", values=(
-                i, name, f"{c['length_px']:.0f}", f"{ang:.0f}",
-                f"{c['med']:.1f}", f"{c['cont']:.2f}", f"{c.get('width', 0):.1f}"))
-            self.rows.append((i, c, r.get("path")))
+                "", i, name, f"{c['length_px']:.0f}", f"{ang:.0f}",
+                f"{c['med']:.1f}", f"{c['cont']:.2f}", f"{c.get('width', 0):.1f}", tag))
+            self.keep[item] = not seq
+            self.rows.append((i, c, r.get("path"), item))
+            if seq:
+                self.tree.item(item, tags=("seq",))
+        try:
+            self.tree.tag_configure("seq", foreground=SEQ_REMOVED_FG)
+        except Exception:                   # noqa: BLE001 - cosmetic
+            pass
+        self._refresh_keep_marks()
+
+    def _refresh_keep_marks(self):
+        for item, k in self.keep.items():
+            if self.tree.exists(item):
+                vals = list(self.tree.item(item, "values"))
+                if vals:
+                    vals[0] = "☑" if k else "☐"
+                    self.tree.item(item, values=vals)
+
+    def _on_tree_click(self, event):
+        if self.tree.identify_region(event.x, event.y) != "cell":
+            return
+        if self.tree.identify_column(event.x) != "#1":
+            return
+        item = self.tree.identify_row(event.y)
+        if item and item in self.keep:
+            self.keep[item] = not self.keep[item]
+            self._refresh_keep_marks()
+
+    def _set_all_keep(self, value):
+        """True = all, False = none, None = only what the sequence filter kept."""
+        for item in self.keep:
+            if value is None:
+                self.keep[item] = not self.tree.item(item, "tags")
+            else:
+                self.keep[item] = value
+        self._refresh_keep_marks()
+
+    def _apply_filter(self):
+        """Hide or show the rows the sequence filter removed."""
+        for (i, c, path, item) in self.rows:
+            if not self.tree.exists(item):
+                continue
+            if c.get("seq") and not self.var_show_removed.get():
+                self.tree.detach(item)
+            else:
+                self.tree.reattach(item, "", "end")
+
+    def _selected_cands(self):
+        return [(i, c, path) for (i, c, path, item) in self.rows
+                if self.keep.get(item) and self.tree.exists(item)]
+
+    def export_selected(self, _event=None):
+        """Write the checked rows to CSV and JSON, next to each other."""
+        sel = self._selected_cands()
+        if not sel:
+            messagebox.showinfo("Meteor Scan", "没有勾选任何候选")
+            return
+        base = filedialog.asksaveasfilename(
+            title="导出勾选的候选", defaultextension=".csv",
+            filetypes=[("CSV 文件", "*.csv")], initialfile="meteor_candidates.csv")
+        if not base:
+            return
+        p = self.params()
+        meta = dict(plugin_version=VERSION, mode=self.var_mode.get(),
+                    min_len_px=float(self.vars["minlen"].get()), params=dataclasses.asdict(p))
+        rows = []
+        for i, c, path in sel:
+            rows.append(dict(frame=i, file=os.path.basename(path) if path else f"frame {i}",
+                             x1=int(c["x1"]), y1=int(c["y1"]), x2=int(c["x2"]), y2=int(c["y2"]),
+                             length_px=round(float(c["length_px"]), 1),
+                             angle_deg=round(float(np.degrees(np.arctan2(c["y2"] - c["y1"], c["x2"] - c["x1"])) % 180), 2),
+                             med_sigma=round(float(c["med"]), 3), p10_sigma=round(float(c["p10"]), 3),
+                             cont=round(float(c["cont"]), 3), width_px=round(float(c.get("width", 0)), 2),
+                             snr_int=round(float(c.get("snr_int", 0)), 1),
+                             sag_pct=c.get("sag_pct"), seq=c.get("seq") or ""))
+        try:
+            with open(base, "w", newline="", encoding="utf-8-sig") as fh:
+                w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+                w.writeheader()
+                w.writerows(rows)
+            js = base[:-4] + ".json" if base.lower().endswith(".csv") else base + ".json"
+            with open(js, "w", encoding="utf-8") as fh:
+                json.dump(dict(meta=meta, candidates=rows), fh, ensure_ascii=False, indent=1)
+        except Exception as e:              # noqa: BLE001
+            messagebox.showerror("Meteor Scan", f"导出失败：\n{e}")
+            return
+        self.lbl_status.configure(text=f"已导出 {len(rows)} 条 -> {os.path.basename(base)} (+ .json)")
 
     # -- overlay -----------------------------------------------------------
     # sirilpy exposes the display overlay: siril.overlay_add_polygon() draws on top of
@@ -524,15 +736,19 @@ class Plugin:
         return True
 
     def overlay_all(self):
-        """Mark every candidate of this frame on Siril's own overlay."""
+        """Mark every checked candidate of the first checked frame on Siril's overlay."""
         if self.siril is None or not self.rows:
             messagebox.showinfo("Meteor Scan", "先跑一次扫描")
             return
-        path = self.rows[0][2]
+        sel = self._selected_cands()
+        if not sel:
+            messagebox.showinfo("Meteor Scan", "没有勾选任何候选")
+            return
+        path = sel[0][2]
         if not path or not os.path.isfile(path):
             messagebox.showwarning("Meteor Scan", "找不到该帧文件")
             return
-        cands = [r[1] for r in self.rows if r[2] == path]
+        cands = [c for (_, c, pth) in sel if pth == path]
         try:
             cur = None
             try:
@@ -544,7 +760,7 @@ class Plugin:
                 self.siril.cmd("load", f'"{path}"')
             if self._draw_candidates(cands):
                 self.lbl_status.configure(
-                    text=f"已在 Siril 叠加层标出 {len(cands)} 条候选（不写文件）")
+                    text=f"已在 Siril 叠加层标出 {len(cands)} 条勾选候选（不写文件）")
         except Exception as e:              # noqa: BLE001
             messagebox.showerror("Meteor Scan", f"叠加失败：\n{e}")
 
@@ -567,10 +783,11 @@ class Plugin:
         sel = self.tree.selection()
         if not sel or self.siril is None:
             return
-        idx = self.tree.index(sel[0])
-        if idx >= len(self.rows):           # tree and rows can drift apart mid-scan
+        item = sel[0]
+        row = next((r for r in self.rows if r[3] == item), None)
+        if row is None:                      # tree and rows can drift apart mid-scan
             return
-        i, cand, path = self.rows[idx]
+        i, cand, path, _ = row
         if path is None:
             messagebox.showinfo("Meteor Scan", "该帧没有对应文件，无法在 Siril 中打开")
             return
@@ -632,8 +849,9 @@ class Plugin:
             self.siril.cmd("boxselect", str(x0), str(y_sel), str(max(1, w)), str(max(1, hh)))
         except Exception:                   # noqa: BLE001 - older siril may not have it
             pass
-        # mark the whole frame's candidates, the picked one in red
-        others = [r[1] for r in self.rows if r[2] == path]
+        # mark the whole frame's checked candidates, the picked one in red
+        others = [c for (i, c, pth, item) in self.rows
+                  if pth == path and (self.keep.get(item) or c is cand)]
         self._draw_candidates(others, highlight=cand)
 
 

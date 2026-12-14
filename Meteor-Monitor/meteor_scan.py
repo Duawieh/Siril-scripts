@@ -14,7 +14,13 @@ are all irrelevant.
 
 Two sub-commands
 ----------------
-scan        single-frame linear detection (fast, ~0.25 s/frame at 16 MP)
+scan        single-frame linear detection (fast, ~0.25 s/frame at 16 MP). With
+            --sequence, candidates that repeat in an adjacent frame are marked
+            "static" (a roof edge, a laser beam, sensor glow) or "ray" (a satellite,
+            a plane, a bird that moved on between two exposures) in the CSV's `seq`
+            column. Only for a real time series: a folder of hand-picked layers is
+            not one, and two meteors on the same ray in two nights are not a
+            satellite.
 transient   group-median search after ECC registration (slow, catches *any* shape,
             not just lines — use it to cross-check a negative result)
 
@@ -25,6 +31,7 @@ Requirements: numpy, opencv-python.  No astropy, no scipy.
 Usage
 -----
     python meteor_scan.py scan  X:/data/lights --min-len-px 320 --annotate 10
+    python meteor_scan.py scan  X:/data/nightscape --sequence
     python meteor_scan.py transient X:/data/lights --group 20
     python meteor_scan.py selftest X:/data/lights/Light_0001.fit
 
@@ -38,6 +45,7 @@ import csv
 import glob
 import os
 import sys
+import threading
 import time
 from dataclasses import dataclass, asdict
 
@@ -154,10 +162,14 @@ class Params:
         return cls(**d)
     snr_min: float = 45.0     # integrated SNR = med * sqrt(length)
     width_max: float = 5.0    # ridge half width at half maximum, binned px.
-                              # A trail is 1-4 px here; a roof line or railing 6-30.
-                              # Measured, not guessed: the two real meteors in the test
-                              # stack come out at 3.5 and 4.0, the two building edges
-                              # above 5.
+                              # A trail is 1-4 px here; a dark railing or a wide
+                              # roof 6-30. Measured, not guessed: the two real
+                              # meteors in the test stack come out at 3.5 and 4.0,
+                              # the two building edges above 5. A reflective roof
+                              # edge or a lit drainpipe is NOT wide: measured on
+                              # eleven nightscape frames, 2.0-3.2, as narrow as a
+                              # trail and passing every gate. Only the sequence
+                              # filter (filter_sequence) tells those apart.
     sag_max: float | None = 0.03   # max sagitta / chord, None disables the arc gate
 
 
@@ -267,10 +279,11 @@ def _profile(nr: np.ndarray, x1, y1, x2, y2):
 def _ridge_width(nr: np.ndarray, x1, y1, x2, y2, band: int = 12, n: int = 60) -> float:
     """Median half width at half maximum across the candidate, in binned pixels.
 
-    This is the one measurement that separates a trail from a building edge. Both are
-    long, straight and bright along their length; a trail is as wide as the PSF
-    (1-2 px here), a roof line or a railing is 5-30 px wide. Length, integrated SNR and
-    continuity all pass for the architecture — width does not.
+    This separates a trail from a wide building edge. Both are long, straight and
+    bright along their length; a trail is as wide as the PSF (1-2 px here), a dark
+    roof line or a railing is 5-30 px wide. Length, integrated SNR and continuity
+    all pass for the architecture — width does not. A reflective edge is narrow
+    enough to pass this too; see filter_sequence().
     """
     h, w = nr.shape
     d = np.array([x2 - x1, y2 - y1], float)
@@ -549,11 +562,39 @@ def detect_lines(nr: np.ndarray, min_len: int, p: Params) -> list[dict]:
     return kept
 
 
-def scan_frame(path: str, min_len_px: int = 320, p: Params | None = None) -> dict:
-    """Run the linear detector on one file. Lengths in the output are original pixels."""
-    p = p or Params()
+def prepare_frame(path: str, p: Params) -> dict:
+    """Load one file and reduce it to the noise-normalised residual the gates read.
+
+    Split out of scan_frame() so a sequence scan can keep the residual of a frame
+    that has candidates and hand it to filter_sequence() as a neighbour, instead
+    of reading the file a second time.
+    """
     b, hdr, kind = load_any(path, p.binning)
     nr, sig = residual(b, p)
+    return dict(path=path, header=hdr, kind=kind, sigma=sig, shape=b.shape, nr=nr)
+
+
+def prepare_array(arr, p: Params) -> dict:
+    """prepare_frame() for pixel data handed over by Siril (FITSEQ / SER)."""
+    a = np.asarray(arr, dtype=np.float32)
+    if a.ndim == 3:
+        a = a.reshape(a.shape[0], a.shape[1], -1).mean(axis=2)
+    b = bin_array(a, p.binning)
+    nr, sig = residual(b, p)
+    return dict(path=None, header={}, kind="ipc", sigma=sig, shape=b.shape, nr=nr)
+
+
+def scan_frame(path: str, min_len_px: int = 320, p: Params | None = None,
+               prep: dict | None = None) -> dict:
+    """Run the linear detector on one file. Lengths in the output are original pixels.
+
+    `prep` is what prepare_frame() returned for the same file and parameters, to
+    skip reading it again.
+    """
+    p = p or Params()
+    if prep is None:
+        prep = prepare_frame(path, p)
+    nr, sig, hdr, kind = prep["nr"], prep["sigma"], prep["header"], prep["kind"]
     min_len = max(int(round(min_len_px / p.binning)), 8)
     cands = detect_lines(nr, min_len, p)
     for c in cands:
@@ -563,8 +604,185 @@ def scan_frame(path: str, min_len_px: int = 320, p: Params | None = None) -> dic
     warn = None
     if kind == "image" and hdr.get("_BIT8") == "1":
         warn = "8-bit bitmap: quantisation and JPEG artefacts break the noise model"
-    return dict(path=path, header=hdr, kind=kind, warn=warn, sigma=sig, shape=b.shape,
-                candidates=cands)
+    return dict(path=path, header=hdr, kind=kind, warn=warn, sigma=sig,
+                shape=prep["shape"], candidates=cands)
+
+
+# ------------------------------------------------------------------- sequence filter
+# A single frame cannot tell a meteor from a roof edge, a laser beam, a satellite
+# or an aeroplane: all of them are a straight, narrow, continuous ridge. What
+# separates them is time. A meteor lasts well under one exposure, so it is seen in
+# one frame and neither in the same place nor further along its ray in the next.
+# Everything else repeats.
+
+@dataclass
+class SeqParams:
+    """Thresholds of filter_sequence(). Sigmas are in units of each frame's own robust
+    noise; lengths are binned pixels."""
+    static_frac: float = 0.5   # same spot on an adjacent frame reads >= this x own median
+    static_min: float = 1.5    # ... and at least this many sigma
+    ray_min: float = 1.5       # continuation on an adjacent frame: median at least
+    ray_frac: float = 0.4      # ... this x own median, and
+    ray_cont: float = 0.6      # ... this fraction of its samples above 1.5 sigma
+    perp: float = 5.0          # +- px across the ray, for a slightly different angle
+    win_min: float = 40.0      # shortest continuation window (160 original px)
+
+
+def _ray_median(nr: np.ndarray, x1, y1, x2, y2, s0: float, s1: float,
+                perp: float = 5.0) -> tuple[float, float]:
+    """Median of `nr` along the ray P1 + s*u for s in [s0, s1] (s = 0 at P1, s = L at
+    P2), at the best of several offsets across the ray. Returns (median, fraction of
+    samples above 1.5 sigma), or (-99, 0) when under 80 % of the window is in the frame."""
+    h, w = nr.shape
+    dx, dy = x2 - x1, y2 - y1
+    L = float(np.hypot(dx, dy))
+    if L < 1e-6:
+        return -99.0, 0.0
+    ux, uy = dx / L, dy / L
+    vx, vy = -uy, ux
+    n = max(int(round(abs(s1 - s0))), 12)
+    ts = np.linspace(s0, s1, n, dtype=np.float32)
+    bx, by = x1 + ux * ts, y1 + uy * ts
+    best = (-99.0, 0.0)
+    for dp in np.arange(-perp, perp + 0.01, 1.0):
+        px = np.rint(bx + dp * vx).astype(np.int32)
+        py = np.rint(by + dp * vy).astype(np.int32)
+        ok = (px >= 1) & (px < w - 1) & (py >= 1) & (py < h - 1)
+        if ok.sum() < 0.8 * n:
+            continue
+        v = nr[py[ok], px[ok]]
+        m = float(np.median(v))
+        if m > best[0]:
+            best = (m, float(np.mean(v > 1.5)))
+    return best
+
+
+def filter_sequence(cands: dict, get_nr, p: Params, sp: SeqParams | None = None) -> int:
+    """Mark every candidate that repeats in an ADJACENT frame. In place.
+
+    Only frames t-1 and t+1 are consulted, never anything further: a sequence can
+    hold two meteors at the same place or on the same ray in different nights, and
+    those must survive. A candidate found to repeat gets `c["seq"]` set to
+
+      "static"  the same segment reads at least max(static_min, static_frac x its
+                own median) on a neighbour: a roof edge, a laser beam, sensor
+                glow, a hot column. Measured on eleven nightscape frames: every
+                roof, drainpipe and railing candidate reads its own median again
+                (+-3 %) on both neighbours; the one real trail in that set reads 0.
+      "ray"     beyond either end of the segment, on a neighbour, a window at
+                least win_min long reads at least max(ray_min, ray_frac x its own
+                median) with ray_cont of its samples above noise: a satellite, a
+                plane, a bird that moved on between two exposures. The same window
+                must NOT read on the candidate's own frame: a continuation is
+                something that was not there before and will not be there after,
+                whereas a roof edge that happens to lie on the ray is there in
+                every frame (measured: the one real trail in the nightscape set
+                points straight at the roof line 400 px below it, which reads
+                3.1 sigma on every frame, itself included).
+
+    and nothing else is touched. `cands` maps frame index -> the candidates of that
+    frame as scan_frame() returned them (original pixels). `get_nr(i)` returns the
+    binned, noise-normalised residual of frame i, or None when it is unavailable
+    (first or last frame of the set, an unreadable file); such a neighbour is
+    skipped. Returns the number of candidates marked.
+    """
+    sp = sp or SeqParams()
+    b = float(p.binning)
+    n_marked = 0
+    for i, cl in cands.items():
+        if not cl:
+            continue
+        neighbours = []
+        for j in (i - 1, i + 1):
+            if j in cands:
+                nr = get_nr(j)
+                if nr is not None:
+                    neighbours.append(nr)
+        own = get_nr(i)
+        for c in cl:
+            x1, y1 = c["x1"] / b, c["y1"] / b
+            x2, y2 = c["x2"] / b, c["y2"] / b
+            L = float(np.hypot(x2 - x1, y2 - y1))
+            if L < 8.0:
+                continue
+            need = max(sp.static_min, sp.static_frac * c["med"])
+            for nr in neighbours:
+                m, _ = _ray_median(nr, x1, y1, x2, y2, 0.1 * L, 0.9 * L, perp=2.0)
+                if m >= need:
+                    c["seq"] = "static"
+                    c["seq_at"] = m
+                    break
+            if c.get("seq"):
+                n_marked += 1
+                continue
+            win = max(0.5 * L, sp.win_min)
+            need = max(sp.ray_min, sp.ray_frac * c["med"])
+            # Windows of `win` length step outward from each end: [L, L+win],
+            # [L+win, L+2*win], ... and the same on the other side. Two windows per
+            # side is enough: a satellite that moved three trail-lengths between two
+            # exposures is faster than anything a meteor watch needs to catch, and a
+            # longer reach only raises the chance of reading a star chain.
+            for nr in neighbours:
+                hit = None
+                for side in (1.0, -1.0):
+                    for k in range(2):
+                        s0 = side * (L + k * win)
+                        s1 = side * (L + (k + 1) * win)
+                        lo, hi = min(s0, s1), max(s0, s1)
+                        m, cont = _ray_median(nr, x1, y1, x2, y2, lo, hi, perp=sp.perp)
+                        if m < -90.0:            # window has left the frame
+                            break
+                        if m >= need and cont >= sp.ray_cont:
+                            # A continuation is new in that frame. If the same window
+                            # is already lit in the candidate's own frame, it is a
+                            # fixed feature the ray happens to cross, not something
+                            # that moved on.
+                            if own is not None:
+                                m0, c0 = _ray_median(own, x1, y1, x2, y2, lo, hi, perp=sp.perp)
+                                if m0 >= sp.ray_min and c0 >= sp.ray_cont:
+                                    continue
+                            hit = m
+                            break
+                    if hit is not None:
+                        break
+                if hit is not None:
+                    c["seq"] = "ray"
+                    c["seq_at"] = hit
+                    break
+            if c.get("seq"):
+                n_marked += 1
+    return n_marked
+
+
+class ResidualCache:
+    """Keeps the last few prepared frames so filter_sequence() does not read a
+    neighbour that was just scanned. Thread-safe; loading happens under the lock so
+    three workers never decode the same file twice."""
+
+    def __init__(self, maxsize: int = 6, loader=None):
+        self.maxsize = maxsize
+        self.loader = loader or prepare_frame
+        self._d: dict = {}
+        self._lock = threading.Lock()
+
+    def get_prep(self, key, p: Params):
+        with self._lock:
+            hit = self._d.get(key)
+            if hit is not None and hit[0] is p:
+                self._d[key] = self._d.pop(key)       # most recent last
+                return hit[1]
+        prep = self.loader(key, p)
+        if prep is None:
+            return None
+        with self._lock:
+            self._d[key] = (p, prep)
+            while len(self._d) > self.maxsize:
+                self._d.pop(next(iter(self._d)))
+        return prep
+
+    def get_nr(self, key, p: Params):
+        prep = self.get_prep(key, p)
+        return None if prep is None else prep["nr"]
 
 
 # ------------------------------------------------------------------------ annotation
@@ -726,6 +944,26 @@ def _worker_scan(task):
     return scan_frame(path, min_len_px, params)
 
 
+def _cli_sequence_filter(results: list[dict], p: Params) -> tuple[int, int]:
+    """scan --sequence: mark candidates that repeat on an adjacent frame, in place.
+
+    results[] only carries the candidates; the residuals are re-read for the frames
+    that sit next to a frame with candidates (a few per night), not for all of them.
+    Returns (n_static, n_ray).
+    """
+    idx_cands = {i: r["candidates"] for i, r in enumerate(results) if r["candidates"]}
+    want = {j for i in idx_cands for j in (i - 1, i + 1) if 0 <= j < len(results)}
+    nrs = {}
+    for j in sorted(want):
+        try:
+            nrs[j] = prepare_frame(results[j]["path"], p)["nr"]
+        except Exception:                   # noqa: BLE001 - an unreadable neighbour is skipped
+            nrs[j] = None
+    filter_sequence(idx_cands, lambda i: nrs.get(i), p)
+    return (sum(1 for cl in idx_cands.values() for c in cl if c.get("seq") == "static"),
+            sum(1 for cl in idx_cands.values() for c in cl if c.get("seq") == "ray"))
+
+
 def _collect(target: str, pattern: str) -> list[str]:
     if os.path.isdir(target):
         files = []
@@ -753,6 +991,9 @@ def main(argv=None) -> int:
     sp.add_argument("--sigma", type=float, default=3.5, help="pixel threshold in robust sigma")
     sp.add_argument("--med-sigma", type=float, default=3.5, help="min median SNR along the line")
     sp.add_argument("--cont", type=float, default=0.70, help="min fraction of line above noise")
+    sp.add_argument("--sequence", action="store_true",
+                    help="drop candidates that repeat in an adjacent frame (static "
+                         "features, satellites, planes). Only for a real time series.")
     sp.add_argument("--annotate", type=int, default=0, help="write crops for this many hit frames")
     sp.add_argument("--annotate-dir", default="candidates")
 
@@ -805,6 +1046,13 @@ def main(argv=None) -> int:
                 if (i + 1) % 50 == 0:
                     print(f"  {i + 1}/{len(files)}  {time.time() - t0:.0f}s")
 
+        # The sequence filter marks the candidate dicts in place, so it runs before
+        # the rows are built from them.
+        if args.sequence:
+            n_st, n_ray = _cli_sequence_filter(results, p)
+            print(f"sequence filter: {n_st} static + {n_ray} ray-continuation marked, "
+                  f"{sum(len(r['candidates']) for r in results) - n_st - n_ray} kept")
+
         for idx, r in enumerate(results):
             if not r["candidates"]:
                 continue
@@ -818,13 +1066,21 @@ def main(argv=None) -> int:
                                  med_sigma=round(c["med"], 2), p10_sigma=round(c["p10"], 2),
                                  cont=round(c["cont"], 3), cv=round(c["cv"], 3),
                                  x1=c["x1"], y1=c["y1"], x2=c["x2"], y2=c["y2"],
-                                 sigma_adu=round(r["sigma"], 2)))
+                                 sigma_adu=round(r["sigma"], 2),
+                                 seq=c.get("seq", ""), seq_at=round(c.get("seq_at", 0.0), 2)))
 
+        kept_rows = [r for r in rows if not r["seq"]]
         with open(args.out, "w", newline="", encoding="utf-8") as fh:
-            w = csv.DictWriter(fh, fieldnames=CSV_FIELDS)
+            w = csv.DictWriter(fh, fieldnames=CSV_FIELDS + (["seq", "seq_at"] if args.sequence else []))
             w.writeheader()
+            # the removed rows are kept in the CSV with their tag, so a wrongly
+            # removed meteor can be found again; the `seq` column says which.
             w.writerows(rows)
-        print(f"\n{hits} of {len(files)} frames have candidates, {len(rows)} rows -> {args.out}")
+        if args.sequence:
+            print(f"{hits} of {len(files)} frames have candidates, {len(rows)} rows "
+                  f"({len(kept_rows)} kept, {len(rows) - len(kept_rows)} marked) -> {args.out}")
+        else:
+            print(f"\n{hits} of {len(files)} frames have candidates, {len(rows)} rows -> {args.out}")
         print(f"{time.time() - t0:.0f}s total, {1000 * (time.time() - t0) / len(files):.0f} ms/frame")
         if hits == 0:
             print("nothing found. Run `selftest` on one of these files to prove the "

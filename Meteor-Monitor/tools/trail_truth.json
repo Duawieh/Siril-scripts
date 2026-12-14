@@ -13,7 +13,10 @@
     "The images are NOT in this repository. Point the regression tool at a directory:",
     "  pic_starfalls  : 9 meteor layer TIFFs, 16-bit RGB 3264x4928, one folder",
     "  lights         : 600 deep-sky light frames (FITS 4928x3264); see _lights_note",
-    "  two JPEGs      : finished composites, 8-bit, informational only"
+    "  two JPEGs      : finished composites, 8-bit, informational only",
+    "  pic_grounds    : 11 nightscape frames, a fixed tripod: roof, drainpipe, railing",
+    "                    and sky. NOT a time series in the meteor sense, but every",
+    "                    candidate except one is architecture; see sequence_sets"
   ],
   "sets": {
     "pic_starfalls": {
@@ -109,5 +112,40 @@
       ],
       "note": "stationary ~3.5 sigma line near the top edge in every frame at identical image coordinates; reported as FIXED, neither hit nor false positive"
     }
+  ],
+  "sequence_sets": {
+    "pic_grounds": {
+      "path": "I:/DCIM/2026.08.12 英仙座流星雨/pic_grounds",
+      "pattern": "grounds*.tif",
+      "note": "11 nightscape frames on a fixed tripod (ground does not move, sky does). In single-frame mode every frame returns 1-5 candidates and all of them are architecture: a reflective roof edge 2000 px long and only 2.0-2.5 px wide, a lit drainpipe 2.5-3.2 px wide, a railing. Narrow enough to pass the width gate, straight enough to pass the arc gate, on sky on one side so the flank gate passes too. Nothing in one frame tells them from a meteor; time does.",
+      "expect_static": 15,
+      "expect_ray": 1,
+      "expect_kept": 0,
+      "expect_by_preset": {
+        "std": {"expect_static": 11, "expect_ray": 0, "expect_kept": 0},
+        "faint": {"expect_static": 15, "expect_ray": 1, "expect_kept": 0}
+      },
+      "_expect_about": [
+        "At min_len 320, faint: 16 candidates. 15 are the roof edge and the drainpipe,",
+        "present at the same coordinates in all 11 frames, and must all come out 'static'.",
+        "The 16th is a 329 px trail in the sky of grounds010 (1344,592)->(1368,264). It",
+        "reads 0.00 sigma at the same spot in the other ten frames, so it is NOT static.",
+        "It IS on the same ray as a dimmer segment in grounds009, one frame earlier, and",
+        "that segment is below the per-frame gates on its own; the ray test finds it.",
+        "Two collinear segments in two consecutive frames with the earlier one dimmer is",
+        "what a satellite looks like, not a meteor, so the filter marks it 'ray' and the",
+        "regression requires that. Both stay in the table greyed out, one click to keep.",
+        "",
+        "At min_len 160 the faint preset returns 32 candidates and all 32 are static."
+      ]
+    }
+  },
+  "_sequence_note": [
+    "sequence_sets are run with filter_sequence() after the per-frame detector. They gate",
+    "the sequence filter only: every candidate must be marked 'static' or 'ray', and the",
+    "counts must match expect_static / expect_ray / expect_kept. The lights set is also",
+    "run through the filter (see _lights_note): its one faint-preset candidate, the real",
+    "satellite trail in frame 0263, must survive unmarked, because nothing repeats on",
+    "0262 or 0264 at its spot or along its ray."
   ]
 }

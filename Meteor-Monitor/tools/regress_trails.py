@@ -26,9 +26,12 @@ A crash is reported as a crash and never as an empty result, because an empty re
 looks exactly like "nothing there".
 
 Exit status: 1 if any gated positive-set trail is missed, the standard preset returns a
-candidate on any negative-set file, or anything crashes. The faint preset reports the
+candidate on any negative-set file, anything crashes, or --sequence finds a sequence
+set whose static / ray / kept counts differ from the truth. The faint preset reports the
 negative set without gating it (see "_lights_note" in the truth file). Use --no-fail to
 run it as a report only.
+
+    python tools/regress_trails.py --sequence         # only the sequence sets
 """
 from __future__ import annotations
 
@@ -148,6 +151,57 @@ def run_file(path: str, min_len: float, p: M.Params) -> tuple[list[dict] | None,
         return None, traceback.format_exc(limit=3).strip().splitlines()[-1]
 
 
+# ------------------------------------------------------------------ sequence
+def run_sequence(folder: str, pattern: str, min_len: float, p: M.Params, keep_all: bool):
+    """Scan a set as a time series and run filter_sequence() over it.
+
+    keep_all=True keeps every residual (a nightscape set is a dozen files). Otherwise
+    only the neighbours of frames with candidates are loaded afterwards, which is what
+    the 600 lights need: all of them would be ~1.5 GB.
+    """
+    files = sorted(glob.glob(os.path.join(folder, pattern)))
+    if not files:
+        return None
+    cands, nrs = {}, {}
+    for i, f in enumerate(files):
+        prep = M.prepare_frame(f, p)
+        cands[i] = M.scan_frame(f, min_len, p, prep=prep)["candidates"]
+        if keep_all:
+            nrs[i] = prep["nr"]
+    if not keep_all:
+        for j in {j for i, cl in cands.items() if cl for j in (i - 1, i + 1)
+                  if 0 <= j < len(files)}:
+            try:
+                nrs[j] = M.prepare_frame(files[j], p)["nr"]
+            except Exception:                 # noqa: BLE001
+                pass
+    M.filter_sequence(cands, lambda i: nrs.get(i), p)
+    return dict(files=files, cands=cands)
+
+
+def sequence_report(name: str, res: dict, spec: dict, pname: str = "faint") -> tuple[str, bool]:
+    n_st = sum(1 for cl in res["cands"].values() for c in cl if c.get("seq") == "static")
+    n_ray = sum(1 for cl in res["cands"].values() for c in cl if c.get("seq") == "ray")
+    kept = [(i, c) for i, cl in res["cands"].items() for c in cl if not c.get("seq")]
+    total = sum(len(cl) for cl in res["cands"].values())
+    per = spec.get("expect_by_preset", {}).get(pname)
+    want = ((per["expect_static"], per["expect_ray"], per["expect_kept"]) if per
+            else (spec.get("expect_static"), spec.get("expect_ray"), spec.get("expect_kept")))
+    ok = (n_st, n_ray, len(kept)) == want
+    line = (f"  [{name}] {len(res['files'])} files: {total} candidates -> "
+            f"static {n_st}, ray {n_ray}, kept {len(kept)}"
+            f" (want {want[0]} / {want[1]} / {want[2]})")
+    for i, c in kept:
+        line += (f"\n        KEPT {os.path.basename(res['files'][i]):<16} len {c['length_px']:.0f} "
+                 f"med {c['med']:.1f}s ({c['x1']},{c['y1']})->({c['x2']},{c['y2']})")
+    for i, cl in res["cands"].items():
+        for c in cl:
+            if c.get("seq") == "ray":
+                line += (f"\n        RAY  {os.path.basename(res['files'][i]):<16} len {c['length_px']:.0f} "
+                         f"med {c['med']:.1f}s -> {c['seq_at']:.1f}s on a neighbour")
+    return line, ok
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--truth", default=DEFAULT_TRUTH)
@@ -157,6 +211,8 @@ def main(argv=None) -> int:
     ap.add_argument("--param", action="append", default=[],
                     help="override one Params field, e.g. --param sigma=1.6 (repeatable)")
     ap.add_argument("--sets", default=None, help="comma list of set names to run; default all")
+    ap.add_argument("--sequence", action="store_true",
+                    help="run the sequence_sets through filter_sequence() and gate the counts")
     ap.add_argument("--no-fail", action="store_true", help="always exit 0")
     ap.add_argument("--quiet", action="store_true", help="only print totals and problems")
     args = ap.parse_args(argv)
@@ -164,6 +220,48 @@ def main(argv=None) -> int:
     truth = json.load(open(args.truth, encoding="utf-8"))
     tol = float(truth.get("tol_px", 30))
     trails = truth["trails"]
+
+    if args.sequence:
+        failed = False
+        seq_sets = truth.get("sequence_sets", {})
+        seq_min_len = args.min_len if args.min_len is not None else 320
+        for pname in (("std", "faint") if args.preset == "both" else (args.preset,)):
+            p = preset(pname, seq_min_len)
+            print(f"\n=== sequence filter, preset {pname}, min_len {seq_min_len} ===")
+            for sname, spec in seq_sets.items():
+                if not os.path.isdir(spec["path"]):
+                    print(f"  [{sname}] no folder at {spec['path']!r} - skipped")
+                    continue
+                res = run_sequence(spec["path"], spec["pattern"], seq_min_len, p, keep_all=True)
+                if res is None:
+                    print(f"  [{sname}] no files matched {spec['pattern']!r} - skipped")
+                    continue
+                line, ok = sequence_report(sname, res, spec, pname)
+                print(line)
+                failed |= not ok
+        # the real satellite trail in the lights must survive the filter unmarked
+        lights = truth["sets"].get("lights")
+        if lights and os.path.isdir(lights["path"]):
+            light_min_len = args.min_len if args.min_len is not None else 160
+            p = preset("faint", light_min_len)
+            res = run_sequence(lights["path"], lights["pattern"], light_min_len, p, keep_all=False)
+            if res is None:
+                print("\n  [lights] no files - skipped")
+            else:
+                marked = [(i, c) for i, cl in res["cands"].items() for c in cl if c.get("seq")]
+                n = sum(len(cl) for cl in res["cands"].values())
+                print(f"\n  [lights] {len(res['files'])} files, faint: {n} candidate(s), "
+                      f"{len(marked)} marked by the sequence filter (want 0: 0263 is a "
+                      f"single-frame satellite trail)")
+                for i, c in marked:
+                    print(f"        MARKED {os.path.basename(res['files'][i])} {c.get('seq')} - regression")
+                failed |= bool(marked)
+        if failed and not args.no_fail:
+            print("\nFAIL")
+            return 1
+        print("\nOK" if not failed else "\n(report only)")
+        return 0
+
     # fixed patterns: lines that are in every frame at the same place (dust on the
     # window). The detector finds them, correctly; they are neither hits nor false
     # positives, so they are taken out before either is counted.
