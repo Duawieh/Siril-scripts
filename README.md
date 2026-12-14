@@ -53,21 +53,12 @@ Home/
 
 ### Python 脚本
 
-Python 脚本不能直接把源码丢进脚本目录——那样每次改代码都要重新复制一遍。
-做法是在 `%APPDATA%\siril\scripts\` 放一个几行的启动器，由它把仓库目录加进 `sys.path`
-再执行真正的脚本。
+本仓库只放单文件的 `.ssf` 或 Python 脚本。多文件的 Python 项目放在各自的仓库里，
+在 `%APPDATA%\siril\scripts\` 放一个几行的启动器，由它指向那个仓库的检出目录再执行。
 
-```bash
-# 以 Meteor-Monitor 为例
-copy Meteor-Monitor\MeteorMonitor.py "%APPDATA%\siril\scripts\"
-```
+#### 流星检测（Meteor Monitor）
 
-启动器里只有一个 `REPO_DIR` 常量需要按你的克隆位置改，或者设环境变量 `SIRIL_SCRIPTS_REPO`。
+**已迁移到独立仓库**：<https://github.com/Duawieh/Siril-Meteor-Monitor>
 
-#### `Meteor-Monitor/`
-
-在 light 序列里自动找**流星 / 卫星轨迹**。逐帧检测，不依赖堆栈，所以跟踪漂移、场旋、
-蒙光渐变和天光变化都不影响结果。可以直接扫描 Siril 当前打开的序列，双击结果在 Siril 里打开对应帧。
-
-依赖 `numpy` 和 `opencv-python`（Siril 自带的 venv 里通常已有）。另有一个浏览器调参面板和纯命令行模式，
-用法见 `Meteor-Monitor/README.md`。
+在 light 序列里自动找流星轨迹，带 Siril 插件界面。上面那段“启动器指向仓库目录”的做法
+就是从它开始的；安装方法见该仓库的 README。
